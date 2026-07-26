@@ -14,6 +14,10 @@ import (
 // when more bytes are written tha declared in a file's Header.Size.
 var ErrWriteTooLong = errors.New("nar: write too long")
 
+// ErrTruncateNotSupported is the error returned by [Writer.Truncate]
+// when the underlying writer does not support sparse allocation.
+var ErrTruncateNotSupported = errors.New("nar: underlying writer cannot sparse allocate")
+
 const (
 	writerStateInit int8 = iota
 	writerStateRoot
@@ -183,6 +187,12 @@ func (nw *Writer) node(hdr *Header) error {
 	return nw.bw.err
 }
 
+// truncateable is the interface to check for the operations we need to support
+// allocation-type dumping
+type truncateable interface {
+	Truncate(size int64) error
+}
+
 // Write writes to the current file in the NAR archive.
 // Write returns the error [ErrWriteTooLong]
 // if more than Header.Size bytes are written after WriteHeader.
@@ -208,6 +218,47 @@ func (nw *Writer) Write(p []byte) (n int, err error) {
 	}
 	nw.remaining -= int64(n)
 	return n, err
+}
+
+// Truncate performs sparse allocation to the current file in the NAR archive
+// *if* the underlying Writer implements Truncate (i.e. is a regular file type).
+// Truncate returns the error [ErrWriteTooLong]
+// if more than Header.Size bytes are written after WriteHeader.
+//
+// Calling Truncate on special types like [fs.ModeDir] and [fs.ModeSymlink]
+// returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
+func (nw *Writer) Truncate(size int64) (err error) {
+	if nw.state != writerStateFile || nw.remaining <= 0 {
+		return ErrWriteTooLong
+	}
+
+	// Flush the writer now to get the buffer properly aligned
+	// (and yield any errors).
+	nw.bw.flush()
+
+	if nw.bw.err != nil {
+		return nw.bw.err
+	}
+
+	// Check writer supports truncate
+	truncator, ok := nw.bw.w.(truncateable)
+	if !ok {
+		return ErrTruncateNotSupported
+	}
+
+	tooLong := size > nw.remaining
+	if tooLong {
+		size = nw.remaining
+	}
+	if size > 0 {
+		// Do the actual truncate
+		err = truncator.Truncate(size)
+		if err == nil && tooLong {
+			err = ErrWriteTooLong
+		}
+	}
+	nw.remaining -= size
+	return err
 }
 
 // Offset returns how many bytes have been written to the underlying writer.
