@@ -182,6 +182,9 @@ func (nw *Writer) node(hdr *Header) error {
 		return fmt.Errorf("nar: %s: cannot support mode %v", hdr.Path, hdr.Mode)
 	}
 	nw.bw.flush()
+	// Update the header in memory so it has an accurate position of the start
+	// of the file for any callback users.
+	hdr.ContentOffset = nw.Offset()
 	nw.lastPath = hdr.Path
 	nw.lastPathDir = hdr.Mode.IsDir()
 	return nw.bw.err
