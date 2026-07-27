@@ -18,6 +18,23 @@ var ErrWriteTooLong = errors.New("nar: write too long")
 // when the underlying writer does not support sparse allocation.
 var ErrTruncateNotSupported = errors.New("nar: underlying writer cannot sparse allocate")
 
+// writerOptions implements modifiers to the NAR output logic
+type writerOptions struct {
+	// contentAlignment is the byte boundaries within the NAR file that file content should be
+	// aligned to. The effect of this is that content-offset is guaranteed to be a multiple of
+	// this number for regular file content.
+	contentAlignment uint64
+}
+
+type WriterOption func(wopts *writerOptions) error
+
+func WithContentAlignment(contentAlignment uint64) WriterOption {
+	return func(wopts *writerOptions) error {
+		wopts.contentAlignment = contentAlignment
+		return nil
+	}
+}
+
 const (
 	writerStateInit int8 = iota
 	writerStateRoot
@@ -39,11 +56,19 @@ type Writer struct {
 	remaining int64
 	// lastPath is the path of the last file system object written to the archive.
 	lastPath string
+	// wopts are user-specifiable modifiers to the output process
+	wopts *writerOptions
 }
 
 // NewWriter returns a new [Writer] writing to w.
-func NewWriter(w io.Writer) *Writer {
-	return &Writer{bw: bufWriter{w: w}}
+func NewWriter(w io.Writer, opts ...WriterOption) *Writer {
+	wopts := new(writerOptions)
+	for _, fn := range opts {
+		if err := fn(wopts); err != nil {
+			return nil
+		}
+	}
+	return &Writer{bw: bufWriter{w: w}, wopts: wopts}
 }
 
 // WriteHeader writes hdr and prepares to accept the file's contents.
