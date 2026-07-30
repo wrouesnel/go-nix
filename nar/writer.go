@@ -264,6 +264,39 @@ func (nw *Writer) Truncate(size int64) (err error) {
 	return err
 }
 
+// Skip discards buffer space for the current file and returns the underlying
+// writer so a callback can implement the actual writes. It is an error to retain
+// a reference to this object after the next call to WriteHeader.
+// Skip returns the error [ErrWriteTooLong] if more than Header.Size bytes are
+// skipped after WriteHeader.
+// It is expected that the caller has or will advance the underlying writer
+// file-position by the number of skipped bytes.
+//
+// Calling Skip on special types like [fs.ModeDir] and [fs.ModeSymlink]
+// returns (nil, [ErrWriteTooLong]) regardless of what the Header.Size claims.
+//
+// This is an advanced interface: misuse will easily cause corrupted output.
+func (nw *Writer) Skip(size int64) (writer io.Writer, err error) {
+	if nw.state != writerStateFile || nw.remaining <= 0 {
+		return nil, ErrWriteTooLong
+	}
+
+	// Flush the writer now to get the buffer properly aligned
+	// (and yield any errors).
+	nw.bw.flush()
+
+	if nw.bw.err != nil {
+		return nil, nw.bw.err
+	}
+
+	tooLong := size > nw.remaining
+	if tooLong {
+		size = nw.remaining
+	}
+	nw.remaining -= size
+	return nw.bw.w, nil
+}
+
 // Offset returns how many bytes have been written to the underlying writer.
 // This can be used to determine the "narOffset" of a regular file's contents
 // if called immediately after the [Writer.WriteHeader] call
