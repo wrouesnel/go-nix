@@ -261,6 +261,8 @@ func (nw *Writer) Truncate(size int64) (err error) {
 		}
 	}
 	nw.remaining -= size
+	// Fake the number of written bytes
+	nw.bw.off += size
 	return err
 }
 
@@ -294,6 +296,8 @@ func (nw *Writer) Skip(size int64) (writer io.Writer, err error) {
 		size = nw.remaining
 	}
 	nw.remaining -= size
+	// Fake the number of written bytes
+	nw.bw.off += size
 	return nw.bw.w, nil
 }
 
