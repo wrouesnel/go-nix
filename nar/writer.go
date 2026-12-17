@@ -14,10 +14,9 @@ import (
 // when more bytes are written tha declared in a file's Header.Size.
 var ErrWriteTooLong = errors.New("nar: write too long")
 
-// ErrNotSparseAllocatable is returned with the provider io.Writer to Writer
-// can't be turned into a sparsely-allocatable type. Currently this means it *must*
-// be backed by an *os.File
-var ErrNotSparseAllocatable = errors.New("nar: underlying writer does not support sparse allocation")
+// ErrTruncateNotSupported is the error returned by [Writer.Truncate]
+// when the underlying writer does not support sparse allocation.
+var ErrTruncateNotSupported = errors.New("nar: underlying writer cannot sparse allocate")
 
 const (
 	writerStateInit int8 = iota
@@ -27,30 +26,11 @@ const (
 	writerStateEnd
 )
 
-type WriterOptions func(options *Writer)
-
-type writerOptions struct {
-	// sparseAllocate when true causes WriteHeader to also trigger immediate allocation
-	// of space for the file content without actually writing anything. Allocation happens
-	// after callback is run. It is an error to call Write when sparseAllocate is enabled.
-	sparseAllocate bool
-	// allocateCallback provides a callback which is run _after_ the writer has allocated space
-	// for content.
-	allocateCallback func(header Header) error
-}
-
-func SparseAllocate(allocateCallback func(header Header) error) WriterOptions {
-	return func(w *Writer) {
-		w.sparseAllocate = true
-		w.allocateCallback = allocateCallback
-	}
-}
-
 // Writer provides sequential writing of a NAR archive.
 // [Writer.WriteHeader] begins a new file with the provided [Header],
 // and then Writer can be treated as an [io.Writer] to supply that file's data.
 type Writer struct {
-	bw BufWriter
+	bw bufWriter
 
 	state int8
 	// lastPathDir is true if the path named by lastPath is a directory.
@@ -59,20 +39,11 @@ type Writer struct {
 	remaining int64
 	// lastPath is the path of the last file system object written to the archive.
 	lastPath string
-	// lastHeader is the last file header which was written to the archive by WriteHeader
-	lastHeader Header
-	// writerOptions are user modifiable configurables to the behavior of the writer
-	writerOptions
 }
 
 // NewWriter returns a new [Writer] writing to w.
-func NewWriter(w io.Writer, writerOptions ...WriterOptions) *Writer {
-	narWriter := &Writer{bw: BufWriter{w: w}}
-	for _, opt := range writerOptions {
-		opt(narWriter)
-	}
-
-	return narWriter
+func NewWriter(w io.Writer) *Writer {
+	return &Writer{bw: bufWriter{w: w}}
 }
 
 // WriteHeader writes hdr and prepares to accept the file's contents.
@@ -94,14 +65,14 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 
 	switch nw.state {
 	case writerStateInit:
-		nw.bw.String(Magic)
+		nw.bw.string(Magic)
 		nw.state = writerStateRoot
 		fallthrough
 	case writerStateRoot:
 		if hdr.Path != "" {
-			nw.bw.String("(")
-			nw.bw.String(TypeToken)
-			nw.bw.String(TypeDirectory)
+			nw.bw.string("(")
+			nw.bw.string(TypeToken)
+			nw.bw.string(TypeDirectory)
 			nw.lastPath = ""
 			nw.lastPathDir = true
 		}
@@ -117,22 +88,13 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 		if nw.lastPath == "" {
 			return fmt.Errorf("nar: archive root is a file")
 		}
-
-		// In sparse allocation mode, calling Write() is not allowed - so we need
-		// to allocate the file here.
-		if nw.remaining > 0 && nw.sparseAllocate {
-			if err := nw.allocateFile(); err != nil {
-				return err
-			}
-		}
-
 		if nw.remaining > 0 {
-			return fmt.Errorf("nar: %d bytes remaining on %s", nw.remaining, FormatLastPath(nw.lastPath))
+			return fmt.Errorf("nar: %d bytes remaining on %s", nw.remaining, formatLastPath(nw.lastPath))
 		}
 		if err := nw.finishFile(); err != nil {
 			return err
 		}
-		nw.bw.String(")") // finish directory entry
+		nw.bw.string(")") // finish directory entry
 
 		if err := nw.node(hdr); err != nil {
 			return err
@@ -146,7 +108,6 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 	default:
 		panic("unreachable")
 	}
-
 	return nil
 }
 
@@ -155,24 +116,24 @@ func (nw *Writer) node(hdr *Header) error {
 		return fmt.Errorf("nar: %s: negative size", hdr.Path)
 	}
 
-	pop, newDirs, err := TreeDelta(nw.lastPath, nw.lastPathDir, hdr.Path)
+	pop, newDirs, err := treeDelta(nw.lastPath, nw.lastPathDir, hdr.Path)
 	if err != nil {
 		return err
 	}
 	for i := 0; i < pop; i++ {
-		nw.bw.String(")") // directory
-		nw.bw.String(")") // parent's entry
+		nw.bw.string(")") // directory
+		nw.bw.string(")") // parent's entry
 	}
 	for newDirs != "" {
-		name := FirstPathComponent(newDirs)
-		nw.bw.String(EntryToken)
-		nw.bw.String("(")
-		nw.bw.String(NameToken)
-		nw.bw.String(name)
-		nw.bw.String(NodeToken)
-		nw.bw.String("(")
-		nw.bw.String(TypeToken)
-		nw.bw.String(TypeDirectory)
+		name := firstPathComponent(newDirs)
+		nw.bw.string(EntryToken)
+		nw.bw.string("(")
+		nw.bw.string(NameToken)
+		nw.bw.string(name)
+		nw.bw.string(NodeToken)
+		nw.bw.string("(")
+		nw.bw.string(TypeToken)
+		nw.bw.string(TypeDirectory)
 
 		newDirs = newDirs[len(name):]
 		if len(newDirs) >= len("/") {
@@ -181,91 +142,58 @@ func (nw *Writer) node(hdr *Header) error {
 	}
 	if hdr.Path != "" {
 		name := slashpath.Base(hdr.Path)
-		nw.bw.String(EntryToken)
-		nw.bw.String("(")
-		nw.bw.String(NameToken)
-		nw.bw.String(name)
-		nw.bw.String(NodeToken)
+		nw.bw.string(EntryToken)
+		nw.bw.string("(")
+		nw.bw.string(NameToken)
+		nw.bw.string(name)
+		nw.bw.string(NodeToken)
 	}
 
 	switch hdr.Mode.Type() {
 	case 0: // regular
-		nw.bw.String("(")
-		nw.bw.String(TypeToken)
-		nw.bw.String(TypeRegular)
+		nw.bw.string("(")
+		nw.bw.string(TypeToken)
+		nw.bw.string(TypeRegular)
 		if hdr.Mode&0o111 != 0 {
-			nw.bw.String(ExecutableToken)
-			nw.bw.String("")
+			nw.bw.string(ExecutableToken)
+			nw.bw.string("")
 		}
-		nw.bw.String(ContentsToken)
-		nw.bw.Uint64(uint64(hdr.Size))
+		nw.bw.string(ContentsToken)
+		nw.bw.uint64(uint64(hdr.Size))
 		nw.state = writerStateFile
 		nw.remaining = hdr.Size
 	case fs.ModeDir:
-		nw.bw.String("(")
-		nw.bw.String(TypeToken)
-		nw.bw.String(TypeDirectory)
+		nw.bw.string("(")
+		nw.bw.string(TypeToken)
+		nw.bw.string(TypeDirectory)
 		nw.state = writerStateSpecial
 	case fs.ModeSymlink:
-		nw.bw.String("(")
-		nw.bw.String(TypeToken)
-		nw.bw.String(TypeSymlink)
-		nw.bw.String(TargetToken)
-		nw.bw.String(hdr.LinkTarget)
-		nw.bw.String(")")
+		nw.bw.string("(")
+		nw.bw.string(TypeToken)
+		nw.bw.string(TypeSymlink)
+		nw.bw.string(TargetToken)
+		nw.bw.string(hdr.LinkTarget)
+		nw.bw.string(")")
 		if hdr.Path != "" {
-			nw.bw.String(")")
+			nw.bw.string(")")
 		}
 		nw.state = writerStateSpecial
 	default:
 		return fmt.Errorf("nar: %s: cannot support mode %v", hdr.Path, hdr.Mode)
 	}
-	nw.bw.Flush()
+	nw.bw.flush()
+	// Update the header in memory so it has an accurate position of the start
+	// of the file for any callback users.
+	hdr.ContentOffset = nw.Offset()
 	nw.lastPath = hdr.Path
 	nw.lastPathDir = hdr.Mode.IsDir()
-	// Record the last header
-	nw.lastHeader = *hdr
-	nw.lastHeader.ContentOffset = nw.Offset()
-
 	return nw.bw.err
 }
 
-// allocatable is the interface to check for the operations we need to support
+// truncateable is the interface to check for the operations we need to support
 // allocation-type dumping
-type allocatable interface {
+type truncateable interface {
 	Truncate(size int64) error
-	Seek(offset int64, whence int) (ret int64, err error)
-}
-
-// allocateFile handles allocating space in the NAR file to hold future content when sparseAllocation mode
-// is used.
-func (nw *Writer) allocateFile() error {
-	// Get the position of the start of the file (most likely the user is about to use
-	// allocateCallback to start backfilling the data)
-	if osFile, ok := nw.bw.w.(allocatable); ok {
-		// Expand the file to the new size
-		if err := osFile.Truncate(nw.bw.off + nw.remaining); err != nil {
-			return err
-		}
-		// Seek to the new logically empty location
-		if _, err := osFile.Seek(nw.remaining, io.SeekCurrent); err != nil {
-			return err
-		}
-		// We have now finished "writing"
-		nw.bw.off += nw.remaining
-		nw.remaining = 0
-		if nw.allocateCallback != nil {
-			// Call the allocateCallback so the user can either populate the file or
-			// record it for later or whatever they're doing.
-			if err := nw.allocateCallback(nw.lastHeader); err != nil {
-				return err
-			}
-		}
-	} else {
-		// Error: can't sparse allocate with something which doesn't support giving us a file path.
-		return ErrNotSparseAllocatable
-	}
-	return nil
 }
 
 // Write writes to the current file in the NAR archive.
@@ -274,12 +202,7 @@ func (nw *Writer) allocateFile() error {
 //
 // Calling Write on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
-// Calling Write on a writer doing sparse allocation _always_ returns
-// (0, [ErrWriteTooLong]) since the write is always completed in the header.
 func (nw *Writer) Write(p []byte) (n int, err error) {
-	if nw.sparseAllocate {
-		return 0, ErrWriteTooLong
-	}
 	if nw.state != writerStateFile || nw.remaining <= 0 {
 		return 0, ErrWriteTooLong
 	}
@@ -298,6 +221,84 @@ func (nw *Writer) Write(p []byte) (n int, err error) {
 	}
 	nw.remaining -= int64(n)
 	return n, err
+}
+
+// Truncate performs sparse allocation to the current file in the NAR archive
+// *if* the underlying Writer implements Truncate (i.e. is a regular file type).
+// Truncate returns the error [ErrWriteTooLong]
+// if more than Header.Size bytes are written after WriteHeader.
+//
+// Calling Truncate on special types like [fs.ModeDir] and [fs.ModeSymlink]
+// returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
+func (nw *Writer) Truncate(size int64) (err error) {
+	if nw.state != writerStateFile || nw.remaining <= 0 {
+		return ErrWriteTooLong
+	}
+
+	// Flush the writer now to get the buffer properly aligned
+	// (and yield any errors).
+	nw.bw.flush()
+
+	if nw.bw.err != nil {
+		return nw.bw.err
+	}
+
+	// Check writer supports truncate
+	truncator, ok := nw.bw.w.(truncateable)
+	if !ok {
+		return ErrTruncateNotSupported
+	}
+
+	tooLong := size > nw.remaining
+	if tooLong {
+		size = nw.remaining
+	}
+	if size > 0 {
+		// Do the actual truncate
+		err = truncator.Truncate(size)
+		if err == nil && tooLong {
+			err = ErrWriteTooLong
+		}
+	}
+	nw.remaining -= size
+	// Fake the number of written bytes
+	nw.bw.off += size
+	return err
+}
+
+// Skip discards buffer space for the current file and returns the underlying
+// writer so a callback can implement the actual writes. It is an error to retain
+// a reference to this object after the next call to WriteHeader.
+// Skip returns the error [ErrWriteTooLong] if more than Header.Size bytes are
+// skipped after WriteHeader.
+// It is expected that the caller has or will advance the underlying writer
+// file-position by the number of skipped bytes.
+//
+// Calling Skip on special types like [fs.ModeDir] and [fs.ModeSymlink]
+// returns (nil, [ErrWriteTooLong]) regardless of what the Header.Size claims.
+//
+// This is an advanced interface: misuse will easily cause corrupted output.
+func (nw *Writer) Skip(size int64) (writer io.Writer, err error) {
+	if nw.state != writerStateFile || nw.remaining <= 0 {
+		return nil, ErrWriteTooLong
+	}
+
+	// Flush the writer now to get the buffer properly aligned
+	// (and yield any errors).
+	nw.bw.flush()
+
+	if nw.bw.err != nil {
+		return nil, nw.bw.err
+	}
+
+	tooLong := size > nw.remaining
+	if tooLong {
+		size = nw.remaining
+	}
+	nw.remaining -= size
+	// Fake the number of written bytes
+	nw.bw.off += size
+	return nw.bw.w, nil
 }
 
 // Offset returns how many bytes have been written to the underlying writer.
@@ -320,20 +321,12 @@ func (nw *Writer) Close() error {
 	case writerStateInit, writerStateRoot:
 		return fmt.Errorf("nar: close: no object written")
 	case writerStateFile:
-		// In sparse allocation mode, calling Write() is not allowed - so we need
-		// to allocate the file here.
-		if nw.remaining > 0 && nw.sparseAllocate {
-			if err := nw.allocateFile(); err != nil {
-				return err
-			}
-		}
-
 		if nw.remaining > 0 {
-			return fmt.Errorf("nar: close: %d bytes remaining on %s", nw.remaining, FormatLastPath(nw.lastPath))
+			return fmt.Errorf("nar: close: %d bytes remaining on %s", nw.remaining, formatLastPath(nw.lastPath))
 		}
 		nw.finishFile()
 		if nw.lastPath != "" {
-			nw.bw.String(")") // finish directory entry
+			nw.bw.string(")") // finish directory entry
 		}
 	case writerStateEnd:
 		nw.bw.err = errors.New("nar: writer closed")
@@ -345,14 +338,14 @@ func (nw *Writer) Close() error {
 		pop++
 	}
 	for i := 0; i < pop; i++ {
-		nw.bw.String(")") // directory
-		nw.bw.String(")") // parent's entry
+		nw.bw.string(")") // directory
+		nw.bw.string(")") // parent's entry
 	}
 	if nw.lastPath != "" || nw.lastPathDir {
-		nw.bw.String(")") // root directory
+		nw.bw.string(")") // root directory
 	}
 
-	nw.bw.Flush()
+	nw.bw.flush()
 	prevErr := nw.bw.err
 	if nw.bw.err == nil {
 		nw.bw.err = errors.New("nar: writer closed")
@@ -361,13 +354,13 @@ func (nw *Writer) Close() error {
 }
 
 func (nw *Writer) finishFile() error {
-	nw.bw.Pad()
-	nw.bw.String(")")
+	nw.bw.pad()
+	nw.bw.string(")")
 	return nw.bw.err
 }
 
-// BufWriter implements buffered NAR string writing.
-type BufWriter struct {
+// bufWriter implements buffered NAR string writing.
+type bufWriter struct {
 	w io.Writer
 	// off is the number of bytes written to w.
 	// It does not include bytes written to buf.
@@ -382,8 +375,8 @@ type BufWriter struct {
 }
 
 // Write passes through a write to the underlying writer.
-func (bw *BufWriter) Write(p []byte) (n int, err error) {
-	bw.Flush()
+func (bw *bufWriter) Write(p []byte) (n int, err error) {
+	bw.flush()
 	if bw.err != nil {
 		return 0, bw.err
 	}
@@ -392,8 +385,8 @@ func (bw *BufWriter) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-// Flush writes any buffered data to the underlying writer.
-func (bw *BufWriter) Flush() {
+// flush writes any buffered data to the underlying writer.
+func (bw *bufWriter) flush() {
 	if bw.err != nil || bw.bufLen == 0 {
 		return
 	}
@@ -406,14 +399,14 @@ func (bw *BufWriter) Flush() {
 	}
 }
 
-// Uint64 writes a little-endian 64-bit integer.
-func (bw *BufWriter) Uint64(x uint64) {
+// uint64 writes a little-endian 64-bit integer.
+func (bw *bufWriter) uint64(x uint64) {
 	if bw.err != nil {
 		return
 	}
-	bw.Pad()
+	bw.pad()
 	if int(bw.bufLen)+8 > len(bw.buf) {
-		bw.Flush()
+		bw.flush()
 		if bw.err != nil {
 			return
 		}
@@ -422,15 +415,15 @@ func (bw *BufWriter) Uint64(x uint64) {
 	bw.bufLen += 8
 }
 
-// String writes a String prefixed by its length.
-func (bw *BufWriter) String(s string) {
-	bw.Uint64(uint64(len(s)))
+// string writes a string prefixed by its length.
+func (bw *bufWriter) string(s string) {
+	bw.uint64(uint64(len(s)))
 	if len(s) == 0 || bw.err != nil {
 		return
 	}
 	n := PadStringSize(len(s))
 	if n > len(bw.buf) {
-		bw.LongString(s)
+		bw.longString(s)
 		return
 	}
 
@@ -442,7 +435,7 @@ func (bw *BufWriter) String(s string) {
 		for ; bw.bufLen < int16(len(bw.buf)); bw.bufLen++ {
 			bw.buf[bw.bufLen] = 0
 		}
-		bw.Flush()
+		bw.flush()
 		if bw.err != nil {
 			return
 		}
@@ -451,15 +444,15 @@ func (bw *BufWriter) String(s string) {
 	// String fits in buffer.
 	nn := copy(bw.buf[bw.bufLen:], s)
 	bw.bufLen += int16(nn)
-	bw.Pad()
+	bw.pad()
 }
 
-func (bw *BufWriter) LongString(s string) {
+func (bw *bufWriter) longString(s string) {
 	// Less common case: string/token does not fit in buffer.
 	// Try to use WriteString if possible, otherwise multiple Writes.
 
 	if sw, ok := bw.w.(io.StringWriter); ok {
-		bw.Flush()
+		bw.flush()
 		if bw.err != nil {
 			return
 		}
@@ -473,7 +466,7 @@ func (bw *BufWriter) LongString(s string) {
 	} else {
 		for i := 0; i < len(s); {
 			if int(bw.bufLen) >= len(bw.buf) {
-				bw.Flush()
+				bw.flush()
 				if bw.err != nil {
 					return
 				}
@@ -484,11 +477,11 @@ func (bw *BufWriter) LongString(s string) {
 		}
 	}
 
-	bw.Pad()
+	bw.pad()
 }
 
-// Pad writes zero bytes until bw.off+bw.bufLen is evenly divisible by StringAlign.
-func (bw *BufWriter) Pad() {
+// pad writes zero bytes until bw.off+bw.bufLen is evenly divisible by StringAlign.
+func (bw *bufWriter) pad() {
 	if bw.err != nil {
 		return
 	}
@@ -498,7 +491,7 @@ func (bw *BufWriter) Pad() {
 		for ; int(bw.bufLen) < len(bw.buf); bw.bufLen++ {
 			bw.buf[bw.bufLen] = 0
 		}
-		bw.Flush()
+		bw.flush()
 		if bw.err != nil {
 			return
 		}
@@ -510,13 +503,13 @@ func (bw *BufWriter) Pad() {
 	}
 }
 
-// TreeDelta computes the directory ends (pops) and/or new directories to be created
+// treeDelta computes the directory ends (pops) and/or new directories to be created
 // in order to advance from one path to another.
-func TreeDelta(oldPath string, oldIsDir bool, newPath string) (pop int, newDirs string, err error) {
+func treeDelta(oldPath string, oldIsDir bool, newPath string) (pop int, newDirs string, err error) {
 	newParent, _ := slashpath.Split(newPath)
 	if shared := oldPath + "/"; strings.HasPrefix(newPath, shared) {
 		if !oldIsDir {
-			return 0, "", fmt.Errorf("%s is not a directory", FormatLastPath(oldPath))
+			return 0, "", fmt.Errorf("%s is not a directory", formatLastPath(oldPath))
 		}
 		newDirs = strings.TrimSuffix(newParent[len(shared):], "/")
 		return pop, strings.TrimSuffix(newDirs, "/"), nil
@@ -536,12 +529,12 @@ func TreeDelta(oldPath string, oldIsDir bool, newPath string) (pop int, newDirs 
 	}
 
 	if oldPath != "" && newPath != "" {
-		newName := FirstPathComponent(newPath[len(shared):])
-		oldName := FirstPathComponent(oldPath[len(shared):])
+		newName := firstPathComponent(newPath[len(shared):])
+		oldName := firstPathComponent(oldPath[len(shared):])
 		if newName <= oldName {
 			return 0, "", fmt.Errorf("%s is not ordered after %s",
-				FormatLastPath(newPath[:len(shared)+len(newName)]),
-				FormatLastPath(oldPath[:len(shared)+len(oldName)]))
+				formatLastPath(newPath[:len(shared)+len(newName)]),
+				formatLastPath(oldPath[:len(shared)+len(oldName)]))
 		}
 	}
 
@@ -549,7 +542,7 @@ func TreeDelta(oldPath string, oldIsDir bool, newPath string) (pop int, newDirs 
 	return pop, newDirs, nil
 }
 
-func FirstPathComponent(path string) string {
+func firstPathComponent(path string) string {
 	i := strings.IndexByte(path, '/')
 	if i == -1 {
 		return path
@@ -557,7 +550,7 @@ func FirstPathComponent(path string) string {
 	return path[:i]
 }
 
-func FormatLastPath(s string) string {
+func formatLastPath(s string) string {
 	if s == "" {
 		return "<root filesystem object>"
 	}

@@ -17,45 +17,37 @@ import (
 // [builtins.filterSource]: https://nixos.org/manual/nix/stable/language/builtins.html#builtins-filterSource
 type SourceFilterFunc func(path string, mode fs.FileMode) bool
 
-// DumpPathOptions allow modifying the behavior of the DumpPath and DumpPathFilter functions.
-type DumpPathOptions func(d *dumpPathOptions)
+// WriteFunc provides an alternative path writer for the NAR file. It is principally useful
+// to use Writer.Truncate when building lazyily allocated NAR files.
+type WriteFunc func(w *Writer, hdr *Header, fspath string) error
 
-type dumpPathOptions struct {
-	writerOptions []WriterOptions
-}
+type DumpOptions func(dopts *dumpOptions) error
 
-// WriterOption applies WriterOptions to a Dumper
-func WriterOption(writerOption WriterOptions) DumpPathOptions {
-	return func(d *dumpPathOptions) {
-		if d.writerOptions == nil {
-			d.writerOptions = make([]WriterOptions, 0)
-		}
-		d.writerOptions = append(d.writerOptions, writerOption)
+func WithWriterFunc(writeFunc WriteFunc) DumpOptions {
+	return func(dopts *dumpOptions) error {
+		dopts.writerFunc = writeFunc
+		return nil
 	}
 }
 
 // DumpPath will serialize a path on the local file system to NAR format,
 // and write it to the passed writer.
-func DumpPath(w io.Writer, path string, options ...DumpPathOptions) error {
-	return DumpPathFilter(w, path, nil, options...)
+func DumpPath(w io.Writer, path string, opts ...DumpOptions) error {
+	return DumpPathFilter(w, path, nil, opts...)
 }
 
 // DumpPathFilter will serialize a path on the local file system to NAR format,
 // and write it to the passed writer, filtering out any files where the filter
 // function returns false.
-func DumpPathFilter(w io.Writer, path string, filter SourceFilterFunc, options ...DumpPathOptions) error {
-	dpo := new(dumpPathOptions)
-	for _, opt := range options {
-		opt(dpo)
-	}
-
+func DumpPathFilter(w io.Writer, path string, filter SourceFilterFunc, opts ...DumpOptions) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("dump nar: %w", err)
 	}
 	parent := filepath.Dir(path)
-	return dump(filepath.Base(path), fs.FileInfoToDirEntry(info), &dumpOptions{
-		nw:         NewWriter(w, dpo.writerOptions...),
+
+	dopts := &dumpOptions{
+		nw:         NewWriter(w),
 		filterFunc: filter,
 		fsys:       os.DirFS(parent),
 		fsPathToFilterPath: func(p string) string {
@@ -64,7 +56,15 @@ func DumpPathFilter(w io.Writer, path string, filter SourceFilterFunc, options .
 		readlink: func(p string) (string, error) {
 			return os.Readlink(filepath.Join(parent, filepath.FromSlash(p)))
 		},
-	})
+	}
+
+	for _, optFn := range opts {
+		if err := optFn(dopts); err != nil {
+			return fmt.Errorf("dump nar: %w", err)
+		}
+	}
+
+	return dump(filepath.Base(path), fs.FileInfoToDirEntry(info), dopts)
 }
 
 // A Dumper contains options for creating a NAR from a filesystem object.
@@ -73,23 +73,32 @@ type Dumper struct {
 	FilterFunc SourceFilterFunc
 	// ReadLink returns the link target of the given path of the filesystem.
 	ReadLink func(string) (string, error)
-	// options is the supplied options configuration from when the dumper was initialized.
-	options dumpPathOptions
+	// WriterFunc overrides the default file write behavior
+	WriterFunc WriteFunc
 }
 
 // Dump serializes an object in the given filesystem to NAR format,
 // writing it to the given writer.
-func (d *Dumper) Dump(w io.Writer, fsys fs.FS, path string) error {
+func (d *Dumper) Dump(w io.Writer, fsys fs.FS, path string, opts ...DumpOptions) error {
 	rootEntry, err := lstatFS(fsys, path)
 	if err != nil {
 		return fmt.Errorf("dump nar: %w", err)
 	}
-	return dump(path, rootEntry, &dumpOptions{
+
+	dopts := &dumpOptions{
 		nw:         NewWriter(w),
 		filterFunc: d.FilterFunc,
 		fsys:       fsys,
 		readlink:   d.ReadLink,
-	})
+	}
+
+	for _, optFn := range opts {
+		if err := optFn(dopts); err != nil {
+			return fmt.Errorf("dump nar: %w", err)
+		}
+	}
+
+	return dump(path, rootEntry, dopts)
 }
 
 type dumpOptions struct {
@@ -98,6 +107,7 @@ type dumpOptions struct {
 	filterFunc         SourceFilterFunc
 	readlink           func(string) (string, error)
 	fsPathToFilterPath func(string) string
+	writerFunc         WriteFunc
 }
 
 func (d *dumpOptions) filter(fsPath string, mode fs.FileMode) bool {
@@ -161,23 +171,27 @@ func dumpSingle(outPath string, fsPath string, ent fs.DirEntry, opts *dumpOption
 			return nil
 		}
 
-		err = opts.nw.WriteHeader(&Header{
+		hdr := &Header{
 			Path: outPath,
 			Mode: mode,
 			Size: info.Size(),
-		})
+		}
+		err = opts.nw.WriteHeader(hdr)
 		if err != nil {
 			return err
 		}
-
-		if !opts.nw.sparseAllocate {
+		if opts.writerFunc != nil {
+			err = opts.writerFunc(opts.nw, hdr, fsPath)
+			if err != nil {
+				return err
+			}
+		} else {
 			f, err := opts.fsys.Open(fsPath)
 			if err != nil {
 				return err
 			}
 			_, err = io.Copy(opts.nw, f)
 			f.Close()
-
 			if err != nil {
 				return err
 			}
