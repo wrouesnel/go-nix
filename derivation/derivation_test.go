@@ -668,3 +668,27 @@ func BenchmarkMarshalText(b *testing.B) {
 		}
 	}
 }
+
+func TestJSONFloatingOutputs(t *testing.T) {
+	// Outputs without a path (floating, deferred) must marshal,
+	// omitting "path" as Nix does, and round trip.
+	d := minimal()
+	d.Outputs = map[string]*Output{
+		"out": {HashAlgorithm: "r:sha256"},
+		"dev": {HashAlgorithm: "r:sha256"},
+	}
+	data, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal("Marshal:", err)
+	}
+	if bytes.Contains(data, []byte(`"path"`)) {
+		t.Errorf("JSON %s contains a path for floating outputs", data)
+	}
+	got := new(Derivation)
+	if err := json.Unmarshal(data, got); err != nil {
+		t.Fatal("Unmarshal:", err)
+	}
+	if diff := cmp.Diff(d, got, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("round trip (-want +got):\n%s", diff)
+	}
+}

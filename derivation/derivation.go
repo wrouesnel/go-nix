@@ -167,7 +167,7 @@ func (d *Derivation) Validate() error {
 // Which fields are set depends on its [OutputKind].
 type Output struct {
 	// Path is the output's store path, if it is known before building.
-	Path nix.StorePath `json:"path"`
+	Path nix.StorePath `json:"path,omitempty"`
 	// HashAlgorithm is the content-addressing method and hash algorithm
 	// of a content-addressed output, such as "r:sha256" or "sha1".
 	// A "r:" prefix means the hash is of the output's NAR serialization;

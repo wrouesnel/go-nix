@@ -176,13 +176,13 @@ func (path StorePath) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText validates and cleans the path in the same way as [ParseStorePath]
-// and stores it into *path.
+// and stores it into *path. On error, *path is unchanged.
 func (path *StorePath) UnmarshalText(data []byte) error {
-	var err error
-	*path, err = ParseStorePath(string(data))
+	parsed, err := ParseStorePath(string(data))
 	if err != nil {
 		return err
 	}
+	*path = parsed
 	return nil
 }
 
