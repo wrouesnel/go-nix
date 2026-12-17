@@ -65,6 +65,11 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 	if err := ValidatePath(hdr.Path); err != nil {
 		return fmt.Errorf("nar: %w", err)
 	}
+	if hdr.Path == "" && (nw.state == writerStateFile || nw.state == writerStateSpecial) {
+		// Without this check, the root would be written again inside itself,
+		// producing a corrupt archive.
+		return fmt.Errorf("nar: root file system object already written")
+	}
 
 	switch nw.state {
 	case writerStateInit:
@@ -94,9 +99,7 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 		if nw.remaining > 0 {
 			return fmt.Errorf("nar: %d bytes remaining on %s", nw.remaining, formatLastPath(nw.lastPath))
 		}
-		if err := nw.finishFile(); err != nil {
-			return err
-		}
+		nw.finishFile()
 		nw.bw.string(")") // finish directory entry
 
 		if err := nw.node(hdr); err != nil {
@@ -208,11 +211,11 @@ type truncateSeeker interface {
 // returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
 // An empty write to a regular file always succeeds.
 func (nw *Writer) Write(p []byte) (n int, err error) {
-	if nw.state != writerStateFile || (nw.remaining <= 0 && len(p) > 0) {
-		return 0, ErrWriteTooLong
-	}
 	if nw.bw.err != nil {
 		return 0, nw.bw.err
+	}
+	if nw.state != writerStateFile || (nw.remaining <= 0 && len(p) > 0) {
+		return 0, ErrWriteTooLong
 	}
 	tooLong := len(p) > int(nw.remaining)
 	if tooLong {
@@ -246,16 +249,16 @@ func (nw *Writer) Write(p []byte) (n int, err error) {
 // Calling Truncate on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns [ErrWriteTooLong] regardless of what the Header.Size claims.
 func (nw *Writer) Truncate(size int64) error {
+	// Flush any buffered data so the underlying file position is accurate.
+	nw.bw.flush()
+	if nw.bw.err != nil {
+		return nw.bw.err
+	}
 	if nw.state != writerStateFile || (nw.remaining <= 0 && size != 0) {
 		return ErrWriteTooLong
 	}
 	if size < 0 {
 		return fmt.Errorf("nar: truncate: negative size")
-	}
-	// Flush any buffered data so the underlying file position is accurate.
-	nw.bw.flush()
-	if nw.bw.err != nil {
-		return nw.bw.err
 	}
 	ts, ok := nw.bw.w.(truncateSeeker)
 	if !ok {
@@ -303,15 +306,17 @@ func (nw *Writer) Truncate(size int64) error {
 // Calling Skip on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns (nil, [ErrWriteTooLong]) regardless of what the Header.Size claims.
 func (nw *Writer) Skip(size int64) (io.Writer, error) {
+	// Flush any buffered data so the underlying writer is positioned
+	// at the start of the skipped bytes.
+	nw.bw.flush()
+	if nw.bw.err != nil {
+		return nil, nw.bw.err
+	}
 	if nw.state != writerStateFile || (nw.remaining <= 0 && size != 0) {
 		return nil, ErrWriteTooLong
 	}
 	if size < 0 {
 		return nil, fmt.Errorf("nar: skip: negative size")
-	}
-	nw.bw.flush()
-	if nw.bw.err != nil {
-		return nil, nw.bw.err
 	}
 	tooLong := size > nw.remaining
 	if tooLong {
@@ -377,10 +382,11 @@ func (nw *Writer) Close() error {
 	return prevErr
 }
 
-func (nw *Writer) finishFile() error {
+// finishFile pads the current file's contents and closes its node.
+// Errors are recorded in nw.bw and reported by its next flush.
+func (nw *Writer) finishFile() {
 	nw.bw.pad()
 	nw.bw.string(")")
-	return nw.bw.err
 }
 
 // bufWriter implements buffered NAR string writing.
@@ -399,6 +405,8 @@ type bufWriter struct {
 }
 
 // Write passes through a write to the underlying writer.
+// Like all bufWriter methods, it records the first error,
+// so the archive cannot be continued after a failed write.
 func (bw *bufWriter) Write(p []byte) (n int, err error) {
 	bw.flush()
 	if bw.err != nil {
@@ -406,7 +414,11 @@ func (bw *bufWriter) Write(p []byte) (n int, err error) {
 	}
 	n, err = bw.w.Write(p)
 	bw.off += int64(n)
-	return n, err
+	if err != nil {
+		bw.err = fmt.Errorf("nar: %w", err)
+		return n, bw.err
+	}
+	return n, nil
 }
 
 // flush writes any buffered data to the underlying writer.
@@ -581,6 +593,9 @@ func formatLastPath(s string) string {
 	return s
 }
 
+// ValidatePath reports whether origPath is a valid path inside a NAR:
+// empty (the root), or slash-separated names that each pass [ValidateFilename],
+// with no leading, trailing or repeated slashes.
 func ValidatePath(origPath string) error {
 	if origPath == "" {
 		return nil
