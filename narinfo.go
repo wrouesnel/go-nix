@@ -196,7 +196,12 @@ func (info *NARInfo) WriteFingerprint(w io.Writer) error {
 	return nil
 }
 
+// unknownDeriver is the Deriver value some binary caches use
+// for a store object with no known deriver.
+const unknownDeriver = "unknown-deriver"
+
 // UnmarshalText decodes a .narinfo file.
+// A Deriver of "unknown-deriver" is treated as no deriver, as Nix does.
 func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 	defer func() {
 		if err != nil {
@@ -303,7 +308,7 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 			references = bytes.Fields(value)
 			referencesLineno = lineno
 		case "Deriver":
-			if info.Deriver != "" {
+			if deriverLineno > 0 {
 				return fmt.Errorf("line %d: duplicate Deriver", lineno)
 			}
 			deriverObject = string(value)
@@ -344,7 +349,9 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 	if info.StorePath == "" {
 		return fmt.Errorf("store path empty")
 	}
-	if deriverLineno > 0 {
+	// Like Nix, treat the placeholder "unknown-deriver"
+	// (written by Cachix and some other caches) as no deriver.
+	if deriverLineno > 0 && deriverObject != unknownDeriver {
 		var err error
 		info.Deriver, err = info.StoreDirectory().Object(deriverObject)
 		if err != nil {

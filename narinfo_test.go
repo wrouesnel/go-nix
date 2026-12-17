@@ -128,6 +128,45 @@ func makeNARInfoUnmarshalTests(tb testing.TB) []narInfoUnmarshalTest {
 			},
 		},
 		{
+			name: "UnknownDeriver",
+			data: "StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
+				"URL: nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz\n" +
+				"Compression: none\n" +
+				"NarHash: sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80\n" +
+				"NarSize: 226488\n" +
+				"Deriver: unknown-deriver\n",
+			want: &NARInfo{
+				StorePath:   "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+				URL:         "nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz",
+				Compression: NoCompression,
+				FileHash:    mustParseHash(tb, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80"),
+				FileSize:    226488,
+				NARHash:     mustParseHash(tb, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80"),
+				NARSize:     226488,
+			},
+		},
+		{
+			name: "DuplicateDeriver",
+			data: "StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
+				"URL: nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz\n" +
+				"Compression: none\n" +
+				"NarHash: sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80\n" +
+				"NarSize: 226488\n" +
+				"Deriver: ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv\n" +
+				"Deriver: ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv\n",
+			err: true,
+		},
+		{
+			name: "InvalidDeriver",
+			data: "StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
+				"URL: nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz\n" +
+				"Compression: none\n" +
+				"NarHash: sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80\n" +
+				"NarSize: 226488\n" +
+				"Deriver: not-a-store-object\n",
+			err: true,
+		},
+		{
 			name: "MinimalCompression",
 			data: "StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
 				"URL: nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz\n" +
@@ -334,4 +373,21 @@ func mustParseSignature(tb testing.TB, s string) *Signature {
 		tb.Fatal(err)
 	}
 	return sig
+}
+
+func TestNARInfoBase16NARHash(t *testing.T) {
+	// Cachix writes NarHash in base16; it must parse to the same hash as base32.
+	want := mustParseHash(t, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80")
+	data := "StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
+		"URL: nar/1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq.nar.xz\n" +
+		"Compression: none\n" +
+		"NarHash: " + want.Base16() + "\n" +
+		"NarSize: 226488\n"
+	info := new(NARInfo)
+	if err := info.UnmarshalText([]byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	if !info.NARHash.Equal(want) {
+		t.Errorf("NARHash = %v; want %v", info.NARHash, want)
+	}
 }
