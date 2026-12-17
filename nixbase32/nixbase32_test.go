@@ -35,6 +35,10 @@ var invalidEncodings = []string{
 	"zz",
 	// this is an even more specific example - it'd decode as 00000000 11
 	"c0",
+	// the leading digit lies entirely past the 5 decoded bytes,
+	// so it must be zero (this used to panic in Decode)
+	"z00000000",
+	"zzzzzzzzz",
 }
 
 func TestEncode(t *testing.T) {
@@ -223,4 +227,56 @@ func BenchmarkValidateString(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestDecodeDirtyDst(t *testing.T) {
+	for _, test := range tests {
+		dst := bytes.Repeat([]byte{0xff}, DecodedLen(len(test.enc)))
+		n, err := Decode(dst, []byte(test.enc))
+		if err != nil || !bytes.Equal(dst[:n], test.dec) {
+			t.Errorf("Decode(dirty dst, %q) = %d, %v (dst=%02x); want %02x", test.enc, n, err, dst[:n], test.dec)
+		}
+	}
+}
+
+func TestDecodeZeroPadding(t *testing.T) {
+	// A zero leading digit past the decoded length is valid padding.
+	want := []byte{0x1f, 0, 0, 0, 0}
+	enc := "0" + EncodeToString(want)
+	if len(enc) != 9 || DecodedLen(len(enc)) != len(want) {
+		t.Fatalf("test setup: %q has decoded length %d", enc, DecodedLen(len(enc)))
+	}
+	got, err := DecodeString(enc)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Errorf("DecodeString(%q) = %02x, %v; want %02x, <nil>", enc, got, err, want)
+	}
+	if err := ValidateString(enc); err != nil {
+		t.Errorf("ValidateString(%q) = %v; want <nil>", enc, err)
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	for _, test := range tests {
+		f.Add(test.enc)
+	}
+	for _, enc := range invalidEncodings {
+		f.Add(enc)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		got, err := DecodeString(s)
+		if verr := ValidateString(s); (verr == nil) != (err == nil) {
+			t.Fatalf("DecodeString(%q) error = %v but ValidateString error = %v", s, err, verr)
+		}
+		if err != nil {
+			return
+		}
+		if len(got) != DecodedLen(len(s)) {
+			t.Fatalf("DecodeString(%q) returned %d bytes; want %d", s, len(got), DecodedLen(len(s)))
+		}
+		// Valid input must round-trip, up to zero padding digits.
+		enc := EncodeToString(got)
+		if strings.TrimLeft(s, "0") != strings.TrimLeft(enc, "0") {
+			t.Fatalf("EncodeToString(DecodeString(%q)) = %q", s, enc)
+		}
+	})
 }

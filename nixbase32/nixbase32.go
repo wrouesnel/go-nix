@@ -27,8 +27,10 @@ func DecodeString(s string) ([]byte, error) {
 // Decode decodes src using nixbase32.
 // It writes at most [DecodedLen] of len(src) bytes to dst
 // and returns the number of bytes written.
+// dst must have room for [DecodedLen] of len(src) bytes.
 func Decode(dst, src []byte) (n int, err error) {
 	maxDstSize := DecodedLen(len(src))
+	clear(dst[:maxDstSize])
 	for n := 0; n < len(src); n++ {
 		b := uint64(n) * 5
 		i := int(b / 8)
@@ -37,7 +39,14 @@ func Decode(dst, src []byte) (n int, err error) {
 		c := src[len(src)-n-1]
 		digit := strings.IndexByte(alphabet, c)
 		if digit == -1 {
-			return i, fmt.Errorf("decode base32: character %q not in Nix alphabet", c)
+			return min(i, maxDstSize), fmt.Errorf("decode base32: character %q not in Nix alphabet", c)
+		}
+		if i >= maxDstSize {
+			// The digit lies entirely in the padding, so it must be zero.
+			if digit != 0 {
+				return maxDstSize, fmt.Errorf("decode base32: non-zero padding")
+			}
+			continue
 		}
 
 		// OR the main pattern
@@ -68,7 +77,12 @@ func ValidateString(src string) error {
 			return fmt.Errorf("decode base32: character %q not in Nix alphabet", c)
 		}
 
-		if i+1 >= maxDstSize {
+		if i >= maxDstSize {
+			// The digit lies entirely in the padding, so it must be zero.
+			if digit != 0 {
+				return fmt.Errorf("decode base32: non-zero padding")
+			}
+		} else if i+1 >= maxDstSize {
 			if carry := byte(digit) >> (8 - j); carry != 0 {
 				// but have a nonzero carry, the encoding is invalid.
 				return fmt.Errorf("decode base32: non-zero padding")
