@@ -213,3 +213,26 @@ func TestParseKeys(t *testing.T) {
 		t.Errorf("ParsePrivateKeys(failing reader) = %v; want %v", err, readErr)
 	}
 }
+
+func TestNARInfoFingerprint(t *testing.T) {
+	info := &NARInfo{
+		StorePath: "/nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin",
+		NARHash:   mustParseHash(t, "sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0"),
+		NARSize:   196040,
+		References: []StorePath{
+			"/nix/store/j5jxw3iy7bbz4a57fh9g2xm2gxmyal8h-zlib-1.2.12",
+			"/nix/store/0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0",
+			"/nix/store/j5jxw3iy7bbz4a57fh9g2xm2gxmyal8h-zlib-1.2.12",
+		},
+	}
+	const want = "1;/nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin;" +
+		"sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0;196040;" +
+		"/nix/store/0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0,/nix/store/j5jxw3iy7bbz4a57fh9g2xm2gxmyal8h-zlib-1.2.12"
+	if got, err := info.Fingerprint(); got != want || err != nil {
+		t.Errorf("Fingerprint() = %q, %v; want %q, <nil>", got, err, want)
+	}
+	info.NARHash = mustParseHash(t, "sha1:0mdqa9w1p6cmli6976v4wi0sw9r4p5pr")
+	if got, err := info.Fingerprint(); err == nil {
+		t.Errorf("Fingerprint() with sha1 nar hash = %q, <nil>; want error", got)
+	}
+}

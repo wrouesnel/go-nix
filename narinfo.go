@@ -242,6 +242,19 @@ func (info *NARInfo) WriteFingerprint(w io.Writer) error {
 	return nil
 }
 
+// Fingerprint returns the store object's "fingerprint", the string that
+// [SignNARInfo] signs: "1;<store path>;<nar hash>;<nar size>;<references>",
+// with the NAR hash in base32 and the references sorted, deduplicated and
+// separated by commas. It returns an error if info cannot be signed,
+// for example because its NAR hash is not SHA-256.
+func (info *NARInfo) Fingerprint() (string, error) {
+	buf, err := info.fingerprint()
+	if err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
 // fingerprint returns the store object's fingerprint in a buffer of the right size.
 func (info *NARInfo) fingerprint() ([]byte, error) {
 	// "1;", three ';' separators, a base32 hash of up to 64 bytes with
