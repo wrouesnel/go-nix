@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -28,11 +29,29 @@ func TestList(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(&test.wantList, got, cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(namesOnly(&test.wantList), got, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("-want +got:\n%s", diff)
 			}
 		})
 	}
+}
+
+// namesOnly returns a copy of ls, written with full paths as [Reader] reports them,
+// with each node's path replaced by its name, as [List] records it.
+func namesOnly(ls *Listing) *Listing {
+	var copyNode func(n *ListingNode) *ListingNode
+	copyNode = func(n *ListingNode) *ListingNode {
+		c := &ListingNode{Header: n.Header}
+		c.Path = n.Path[strings.LastIndexByte(n.Path, '/')+1:]
+		for name, child := range n.Entries {
+			if c.Entries == nil {
+				c.Entries = make(map[string]*ListingNode)
+			}
+			c.Entries[name] = copyNode(child)
+		}
+		return c
+	}
+	return &Listing{Root: *copyNode(&ls.Root)}
 }
 
 const testListingJSON = `
@@ -75,7 +94,7 @@ func wantListing() *Listing {
 					},
 					Entries: map[string]*ListingNode{
 						"curl": {Header: Header{
-							Path:          "bin/curl",
+							Path:          "curl",
 							Mode:          0o555,
 							Size:          182520,
 							ContentOffset: 400,

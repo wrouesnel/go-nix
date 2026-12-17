@@ -18,20 +18,21 @@ func testFS(t *testing.T, entries map[string]string) *FS {
 	for path, v := range entries {
 		dir := root
 		parts := strings.Split(path, "/")
-		for i, name := range parts[:len(parts)-1] {
+		for _, name := range parts[:len(parts)-1] {
 			next := dir.Entries[name]
 			if next == nil {
 				next = &ListingNode{
-					Header:  Header{Path: strings.Join(parts[:i+1], "/"), Mode: modeDirectory},
+					Header:  Header{Path: name, Mode: modeDirectory},
 					Entries: map[string]*ListingNode{},
 				}
 				dir.Entries[name] = next
 			}
 			dir = next
 		}
-		node := &ListingNode{Header: Header{Path: path, Mode: modeRegular, Size: 4}}
+		name := parts[len(parts)-1]
+		node := &ListingNode{Header: Header{Path: name, Mode: modeRegular, Size: 4}}
 		if target, ok := strings.CutPrefix(v, "->"); ok {
-			node.Header = Header{Path: path, Mode: modeSymlink, LinkTarget: target, Size: int64(len(target))}
+			node.Header = Header{Path: name, Mode: modeSymlink, LinkTarget: target, Size: int64(len(target))}
 		}
 		dir.Entries[parts[len(parts)-1]] = node
 	}

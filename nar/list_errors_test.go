@@ -64,14 +64,14 @@ func TestListingUnmarshalJSONErrors(t *testing.T) {
 		})
 	}
 
-	// Executable false is a plain regular file; nested paths are recorded.
+	// Executable false is a plain regular file; nested entries record their names.
 	ls := new(Listing)
 	data := `{"version":1,"root":{"type":"directory","entries":{"d":{"type":"directory","entries":{"f":{"type":"regular","executable":false,"size":3,"narOffset":8}}}}}}`
 	if err := json.Unmarshal([]byte(data), ls); err != nil {
 		t.Fatal(err)
 	}
 	f := ls.Root.Entries["d"].Entries["f"]
-	if f.Path != "d/f" || f.Mode != modeRegular || f.Size != 3 || f.ContentOffset != 8 {
+	if f.Path != "f" || f.Mode != modeRegular || f.Size != 3 || f.ContentOffset != 8 {
 		t.Errorf("nested file = %+v", f.Header)
 	}
 }

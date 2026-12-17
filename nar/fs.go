@@ -122,55 +122,74 @@ var errSymlinkLoop = errors.New("too many levels of symbolic links")
 
 func (fsys *FS) find(path string) (*ListingNode, error) {
 	followed := 0
-	return fsys.findFollowing(path, &followed)
+	node, _, err := fsys.findFollowing(path, &followed)
+	return node, err
 }
 
 // findFollowing resolves path, counting the symbolic links it follows in *followed
 // so that cycles end in an error instead of unbounded recursion.
-func (fsys *FS) findFollowing(path string, followed *int) (*ListingNode, error) {
+// It also returns the path of the node it finds, with symbolic links resolved.
+func (fsys *FS) findFollowing(path string, followed *int) (*ListingNode, string, error) {
 	if !fs.ValidPath(path) {
-		return nil, fs.ErrInvalid
+		return nil, "", fs.ErrInvalid
 	}
 	if path == "." {
-		return &fsys.ls.Root, nil
+		return &fsys.ls.Root, "", nil
 	}
 	curr := &fsys.ls.Root
-
-	for path != "" {
-		i := strings.IndexByte(path, '/')
-		end := i + 1
-		if i < 0 {
-			i = len(path)
-			end = i
+	// The path of curr is resolved + "/" + path[start:pos] (without the slash
+	// if either part is empty). Listing nodes hold only their names,
+	// so this is tracked here, and only built when a symbolic link needs it.
+	resolved := ""
+	start := 0
+	join := func(end int) string {
+		rest := strings.TrimSuffix(path[start:end], "/")
+		switch {
+		case resolved == "":
+			return rest
+		case rest == "":
+			return resolved
+		default:
+			return resolved + "/" + rest
 		}
-		name := path[:i]
+	}
+
+	for pos := 0; pos < len(path); {
+		i := strings.IndexByte(path[pos:], '/')
+		end := pos + i + 1
+		if i < 0 {
+			i = len(path) - pos
+			end = len(path)
+		}
+		name := path[pos : pos+i]
 		next := curr.Entries[name]
 		if next == nil {
-			return nil, fs.ErrNotExist
+			return nil, "", fs.ErrNotExist
 		}
 
 		if next.Mode.Type() == fs.ModeSymlink {
 			if slashpath.IsAbs(next.LinkTarget) {
-				return nil, fmt.Errorf("cannot resolve symlink to %s", next.LinkTarget)
+				return nil, "", fmt.Errorf("cannot resolve symlink to %s", next.LinkTarget)
 			}
 			*followed++
 			if *followed > maxSymlinks {
-				return nil, errSymlinkLoop
+				return nil, "", errSymlinkLoop
 			}
-			parent := curr.Path
+			parent := join(pos)
 			if parent == "" {
 				parent = "."
 			}
 			var err error
-			next, err = fsys.findFollowing(slashpath.Join(parent, next.LinkTarget), followed)
+			next, resolved, err = fsys.findFollowing(slashpath.Join(parent, next.LinkTarget), followed)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
+			start = end
 		}
 		curr = next
-		path = path[end:]
+		pos = end
 	}
-	return curr, nil
+	return curr, join(len(path)), nil
 }
 
 // ReadLink returns the destination of the named symbolic link.

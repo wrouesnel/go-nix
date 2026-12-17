@@ -51,7 +51,12 @@ func List(r io.Reader) (*Listing, error) {
 			if curr.Entries == nil {
 				curr.Entries = make(map[string]*ListingNode)
 			}
-			curr.Entries[name] = &ListingNode{Header: *hdr}
+			// Keep only the name, copied so that it does not hold on to
+			// the full path: see [ListingNode].
+			name = strings.Clone(name)
+			node := &ListingNode{Header: *hdr}
+			node.Path = name
+			curr.Entries[name] = node
 		}
 	}
 }
@@ -119,7 +124,7 @@ func (ls *Listing) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("unmarshal nar listing: missing root")
 	}
 	var root ListingNode
-	if err := root.fromJSON("", doc.Root); err != nil {
+	if err := root.fromJSON("", 0, doc.Root); err != nil {
 		return fmt.Errorf("unmarshal nar listing: %v", err)
 	}
 	ls.Root = root
@@ -138,6 +143,12 @@ type listingNodeJSON struct {
 }
 
 // ListingNode is an entry in a [Listing].
+//
+// Its Header's Path is the entry's name in its parent directory
+// (empty for the root), not its full path as [Reader] returns it.
+// Full paths would make a listing's memory grow with the depth of the tree
+// as well as the number of entries, far beyond the size of the NAR:
+// as it is, a listing's memory is proportional to the NAR's size.
 type ListingNode struct {
 	Header
 	Entries map[string]*ListingNode
@@ -204,13 +215,13 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// fromJSON fills in node, at path, from its JSON.
-// path is built from validated names.
-func (node *ListingNode) fromJSON(path string, j *listingNodeJSON) error {
+// fromJSON fills in node, named name, from its JSON.
+// pathLen is the length of its full path in the NAR.
+func (node *ListingNode) fromJSON(name string, pathLen int, j *listingNodeJSON) error {
 	if j == nil {
-		return fmt.Errorf("%s: null node", formatLastPath(path))
+		return fmt.Errorf("null node")
 	}
-	node.Path = path
+	node.Path = name
 	switch j.Type {
 	case TypeRegular:
 		node.Mode = modeRegular
@@ -264,22 +275,36 @@ func (node *ListingNode) fromJSON(path string, j *listingNodeJSON) error {
 			if err := ValidateFilename(name); err != nil {
 				return fmt.Errorf("entries: %v", err)
 			}
-			childPath := name
-			if path != "" {
-				if len(path)+len("/")+len(name) > PathMaxLen {
-					return fmt.Errorf("path of %q in %.40q... longer than %d bytes", name, path, PathMaxLen)
-				}
-				childPath = path + "/" + name
+			childLen := len(name)
+			if pathLen > 0 {
+				childLen += pathLen + len("/")
+			}
+			if childLen > PathMaxLen {
+				return fmt.Errorf("path of %q longer than %d bytes", name, PathMaxLen)
 			}
 			newNode := new(ListingNode)
-			if err := newNode.fromJSON(childPath, child); err != nil {
-				return err
+			if err := newNode.fromJSON(name, childLen, child); err != nil {
+				if pe, ok := err.(*listingPathError); ok {
+					pe.path = name + "/" + pe.path
+					return pe
+				}
+				return &listingPathError{name, err}
 			}
 			node.Entries[name] = newNode
 		}
 	}
 	return nil
 }
+
+// listingPathError is an error in the listing JSON of the entry at path.
+// fromJSON builds the path as the error returns up the tree,
+// so that a valid listing never needs full paths.
+type listingPathError struct {
+	path string
+	err  error
+}
+
+func (e *listingPathError) Error() string { return e.path + ": " + e.err.Error() }
 
 // appendJSONString appends s as a JSON string, exactly as [json.Marshal] encodes it.
 func appendJSONString(dst []byte, s string) []byte {
