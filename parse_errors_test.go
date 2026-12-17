@@ -79,9 +79,16 @@ func TestNARInfoUnmarshalTextErrors(t *testing.T) {
 		"BadNarSize":         replace("NarSize: 226488", "NarSize: -1"),
 		"NonNumericNarSize":  replace("NarSize: 226488", "NarSize: big"),
 		"BadReference":       replace("References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References: glibc"),
-		"BadSig":             replace("Sig: cache.nixos.org-1:", "Sig: cache.nixos.org-1:x"),
-		"BadCA":              replace("CA: fixed:", "CA: unfixed:"),
-		"NoURL":              replace(lineOf("URL"), ""),
+		// A name with a slash would name an object outside the store directory.
+		"ReferenceEscapes":  replace("References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References: ../x/3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8"),
+		"ReferenceSubdir":   replace("References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References: sub/3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8"),
+		"ReferenceAbsolute": replace("References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References: /3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8"),
+		"ReferenceDot":      replace("References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References: ."),
+		"DeriverEscapes":    replace(lineOf("Deriver"), "Deriver: ../x/ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv\n"),
+		"DeriverSubdir":     replace(lineOf("Deriver"), "Deriver: sub/ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv\n"),
+		"BadSig":            replace("Sig: cache.nixos.org-1:", "Sig: cache.nixos.org-1:x"),
+		"BadCA":             replace("CA: fixed:", "CA: unfixed:"),
+		"NoURL":             replace(lineOf("URL"), ""),
 	}
 	// Every field except Sig may appear only once,
 	// even when its first value is empty.
@@ -184,5 +191,45 @@ func TestContentAddressErrors(t *testing.T) {
 	}
 	if !ca.Equal(ca) || ca.Equal(FlatFileContentAddress(ca.Hash())) {
 		t.Error("Equal wrong")
+	}
+}
+
+func TestNARInfoCompressionNames(t *testing.T) {
+	for _, c := range []CompressionType{NoCompression, Gzip, Bzip2, XZ, Zstandard, Lzip, LZ4, Brotli} {
+		text := strings.Replace(testNARInfoText, "Compression: xz", "Compression: "+string(c), 1)
+		if c == NoCompression {
+			// Without compression, the file is the NAR.
+			text = strings.Replace(text, "FileHash: sha256:1nhgq6wcggx0plpy4991h3ginj6hipsdslv4fd4zml1n707j26yq\n", "", 1)
+			text = strings.Replace(text, "FileSize: 50088\n", "", 1)
+		}
+		info := new(NARInfo)
+		if err := info.UnmarshalText([]byte(text)); err != nil {
+			t.Errorf("%s: %v", c, err)
+			continue
+		}
+		if info.Compression != c {
+			t.Errorf("Compression = %q; want %q", info.Compression, c)
+		}
+	}
+}
+
+func TestNARInfoRootStoreDirectory(t *testing.T) {
+	// A store in "/" is unusual but valid.
+	text := "StorePath: /s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\n" +
+		"URL: nar/x.nar\n" +
+		"Compression: none\n" +
+		"NarHash: sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80\n" +
+		"NarSize: 226488\n" +
+		"References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8\n" +
+		"Deriver: ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv\n"
+	info := new(NARInfo)
+	if err := info.UnmarshalText([]byte(text)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(info.References[0]); got != "/3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8" {
+		t.Errorf("reference = %q", got)
+	}
+	if got := string(info.Deriver); got != "/ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv" {
+		t.Errorf("deriver = %q", got)
 	}
 }

@@ -176,3 +176,16 @@ func TestStorePathPartsMatchPathPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreDirectoryObjectUnclean(t *testing.T) {
+	const name = "s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1"
+	for _, dir := range []StoreDirectory{"/nix//store", "/nix/store/", "/nix/./store"} {
+		p, err := dir.Object(name)
+		if err != nil || p != "/nix/store/"+name {
+			t.Errorf("StoreDirectory(%q).Object(name) = %q, %v; want /nix/store/%s", dir, p, err, name)
+		}
+	}
+	if p, err := StoreDirectory("/nix/store").Object("tooshort"); err == nil {
+		t.Errorf("Object(tooshort) = %q; want error", p)
+	}
+}

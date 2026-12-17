@@ -149,7 +149,30 @@ func FuzzParseHash(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, s string) {
-		ParseHash(s)
+		h, err := ParseHash(s)
+		var viaText Hash
+		textErr := viaText.UnmarshalText([]byte(s))
+		if (err == nil) != (textErr == nil) || err == nil && !h.Equal(viaText) {
+			t.Fatalf("ParseHash(%q) = %v, %v; UnmarshalText = %v, %v", s, h, err, viaText, textErr)
+		}
+		if err != nil {
+			return
+		}
+		// Every encoding parses back to the same hash.
+		for _, enc := range []string{h.Base16(), h.Base32(), h.Base64(), h.SRI(), h.String()} {
+			if back, err := ParseHash(enc); err != nil || !back.Equal(h) {
+				t.Errorf("ParseHash(%q) = %v, %v; want %v", enc, back, err, h)
+			}
+		}
+		raw := h.Type().String() + ":"
+		for _, enc := range []string{h.RawBase16(), h.RawBase32(), h.RawBase64()} {
+			if back, err := ParseHash(raw + enc); err != nil || !back.Equal(h) {
+				t.Errorf("ParseHash(%q) = %v, %v; want %v", raw+enc, back, err, h)
+			}
+		}
+		if text, err := h.MarshalText(); err != nil || string(text) != h.SRI() {
+			t.Errorf("MarshalText() = %q, %v; want %q", text, err, h.SRI())
+		}
 	})
 }
 

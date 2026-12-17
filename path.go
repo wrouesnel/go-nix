@@ -212,7 +212,7 @@ func isCleanAbs(path string) bool {
 		return true
 	}
 	// Check each element after a slash: it must not be empty, "." or "..".
-	for i := 0; i < len(path); {
+	for i := 0; ; {
 		rest := path[i+1:]
 		if rest == "" || rest[0] == '/' {
 			return false
@@ -227,7 +227,6 @@ func isCleanAbs(path string) bool {
 		}
 		i += 1 + j
 	}
-	return true
 }
 
 func cutPrefix(s, prefix string) (after string, found bool) {

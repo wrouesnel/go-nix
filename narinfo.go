@@ -81,7 +81,7 @@ func (info *NARInfo) AddSignatures(sigs ...*Signature) {
 addLoop:
 	for _, newSig := range sigs {
 		for _, oldSig := range info.Sig {
-			if oldSig.String() == newSig.String() {
+			if oldSig.name == newSig.name && bytes.Equal(oldSig.data, newSig.data) {
 				continue addLoop
 			}
 		}
@@ -264,7 +264,7 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 	var seen uint16
 	var references [][]byte
 	var referencesLineno int
-	var deriverObject string
+	var deriverObject []byte
 	var deriverLineno int
 	for lineno := 1; len(src) > 0; lineno++ {
 		i := bytes.IndexByte(src, ':')
@@ -274,7 +274,9 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		if i+len(": ") > len(src) {
 			return fmt.Errorf("line %d: %w", lineno, io.ErrUnexpectedEOF)
 		}
-		key := string(src[:i])
+		// Converting key to a string only to index or switch on it,
+		// or in an error, keeps it from allocating for every line.
+		key := src[:i]
 		lineno += bytes.Count(src[:i+len(": ")], newline)
 		src = src[i+len(": "):]
 
@@ -285,14 +287,14 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		value := src[:i]
 		src = src[i+1:]
 
-		if bit := narInfoFields[key]; bit != 0 {
+		if bit := narInfoFields[string(key)]; bit != 0 {
 			if seen&bit != 0 {
-				return fmt.Errorf("line %d: duplicate %s", lineno, key)
+				return fmt.Errorf("line %d: duplicate %s", lineno, string(key))
 			}
 			seen |= bit
 		}
 
-		switch key {
+		switch string(key) {
 		case "StorePath":
 			if len(value) == 0 {
 				return fmt.Errorf("line %d: empty StorePath", lineno)
@@ -305,7 +307,7 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		case "URL":
 			info.URL = string(value)
 		case "Compression":
-			info.Compression = CompressionType(value)
+			info.Compression = compressionType(value)
 			if info.Compression == "" {
 				return fmt.Errorf("line %d: empty Compression", lineno)
 			}
@@ -342,7 +344,7 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 			references = bytes.Fields(value)
 			referencesLineno = lineno
 		case "Deriver":
-			deriverObject = string(value)
+			deriverObject = value
 			deriverLineno = lineno
 		case "System":
 			info.System = string(value)
@@ -376,9 +378,9 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 	}
 	// Like Nix, treat the placeholder "unknown-deriver"
 	// (written by Cachix and some other caches) as no deriver.
-	if deriverLineno > 0 && deriverObject != unknownDeriver {
+	if deriverLineno > 0 && string(deriverObject) != unknownDeriver {
 		var err error
-		info.Deriver, err = info.StoreDirectory().Object(deriverObject)
+		info.Deriver, err = joinObject(info.StoreDirectory(), deriverObject)
 		if err != nil {
 			return fmt.Errorf("line %d: Deriver: %v", deriverLineno, err)
 		}
@@ -395,6 +397,19 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 	return info.validateAll(false)
 }
 
+// joinObject returns the store path in dir of the object name.
+func joinObject(dir StoreDirectory, name []byte) (StorePath, error) {
+	prefix := string(dir)
+	if prefix == "/" {
+		prefix = ""
+	}
+	if bytes.IndexByte(name, '/') >= 0 {
+		return "", fmt.Errorf("invalid object name %q", name)
+	}
+	// As in joinReferences, ParseStorePath checks the rest of the name.
+	return ParseStorePath(prefix + "/" + string(name))
+}
+
 // joinReferences returns the store paths in dir of the object names in names.
 // The paths share one allocation: a store object's references
 // are parsed and discarded together.
@@ -405,6 +420,9 @@ func joinReferences(dir StoreDirectory, names [][]byte) ([]StorePath, error) {
 	}
 	n := 0
 	for _, name := range names {
+		if bytes.IndexByte(name, '/') >= 0 {
+			return nil, fmt.Errorf("invalid object name %q", name)
+		}
 		n += len(prefix) + len("/") + len(name)
 	}
 	var sb strings.Builder
@@ -420,9 +438,9 @@ func joinReferences(dir StoreDirectory, names [][]byte) ([]StorePath, error) {
 	start := 0
 	for i, name := range names {
 		end := start + len(prefix) + len("/") + len(name)
-		// Names cannot contain a slash or be "." or "..", since store object
-		// names may not contain a slash and are longer than that,
-		// so ParseStorePath fully checks the name.
+		// The name has no slash, so it is the path's last element, and it
+		// cannot be "." or "..", which are too short to be store object names:
+		// ParseStorePath checks the rest.
 		ref, err := ParseStorePath(all[start:end])
 		if err != nil {
 			return nil, err
@@ -511,6 +529,31 @@ func (info *NARInfo) marshaledSizeHint() int {
 		}
 	}
 	return n
+}
+
+// compressionType returns the CompressionType named by b,
+// without allocating for the known types.
+func compressionType(b []byte) CompressionType {
+	switch string(b) {
+	case string(NoCompression):
+		return NoCompression
+	case string(Gzip):
+		return Gzip
+	case string(Bzip2):
+		return Bzip2
+	case string(XZ):
+		return XZ
+	case string(Zstandard):
+		return Zstandard
+	case string(Lzip):
+		return Lzip
+	case string(LZ4):
+		return LZ4
+	case string(Brotli):
+		return Brotli
+	default:
+		return CompressionType(b)
+	}
 }
 
 // CompressionType is an enumeration of compression algorithms used in [NARInfo].

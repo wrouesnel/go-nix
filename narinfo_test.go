@@ -269,6 +269,11 @@ func FuzzNARInfo(f *testing.F) {
 			// Many inputs will be invalid during fuzzing. That's fine.
 			return
 		}
+		// Anything UnmarshalText accepts must pass full validation,
+		// including the checks it skips because parsing already did them.
+		if err := info.validate(); err != nil {
+			t.Fatalf("UnmarshalText accepted an invalid NARInfo: %v", err)
+		}
 
 		// So we have a valid input. We should be able to round-trip.
 		intermediate, err := info.MarshalText()

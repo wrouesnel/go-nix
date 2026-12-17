@@ -252,3 +252,14 @@ func TestHashAppendBase32(t *testing.T) {
 		}
 	}
 }
+
+func TestHashZeroAndLongInput(t *testing.T) {
+	var zero Hash
+	if zero.SRI() != "" || zero.Base32() != "" || zero.RawBase16() != "" {
+		t.Errorf("zero hash encodings = %q, %q, %q; want empty", zero.SRI(), zero.Base32(), zero.RawBase16())
+	}
+	long := "sha256:" + strings.Repeat("0", 300)
+	if _, err := ParseHash(long); err == nil {
+		t.Error("ParseHash(300 digits) = <nil>")
+	}
+}
