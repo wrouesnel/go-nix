@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/wrouesnel/go-nix"
 )
@@ -37,7 +38,7 @@ func ReadDerivation(r io.Reader) (*Derivation, error) {
 // and environment variables sorted by name without duplicates.
 // It does not otherwise validate the derivation; see [Derivation.Validate].
 func (d *Derivation) UnmarshalText(data []byte) error {
-	p := &atermParser{data: data}
+	p := &atermParser{data: data, text: string(data)}
 	drv, err := p.derivation()
 	if err != nil {
 		return fmt.Errorf("parse derivation: offset %d: %w", p.pos, err)
@@ -48,6 +49,9 @@ func (d *Derivation) UnmarshalText(data []byte) error {
 
 type atermParser struct {
 	data []byte
+	// text is data as a string. Strings without escapes are substrings of it,
+	// so parsing allocates once for all of them.
+	text string
 	pos  int
 }
 
@@ -266,7 +270,7 @@ func (p *atermParser) string() (string, error) {
 	for p.pos < len(p.data) {
 		switch p.data[p.pos] {
 		case '"':
-			s := string(p.data[start:p.pos])
+			s := p.text[start:p.pos]
 			p.pos++
 			return s, nil
 		case '\\':
@@ -313,7 +317,7 @@ func (d *Derivation) MarshalText() ([]byte, error) {
 // aterm returns the derivation in ATerm format.
 func (d *Derivation) aterm() []byte {
 	// appendATerm fails only for a missing input replacement.
-	b, _ := d.appendATerm(nil, false, nil)
+	b, _ := d.appendATerm(make([]byte, 0, d.atermSize()), false, nil)
 	return b
 }
 
@@ -331,19 +335,20 @@ func (d *Derivation) WriteDerivation(w io.Writer) error {
 // by its entry, merging the output names of inputs with the same replacement.
 // Both are used to compute the derivation's hash modulo its outputs and inputs.
 func (d *Derivation) appendATerm(buf []byte, maskOutputs bool, inputReplacements map[nix.StorePath]string) ([]byte, error) {
-	inputs := make(map[string][]string, len(d.InputDerivations))
-	for drvPath, outputs := range d.InputDerivations {
-		key := string(drvPath)
-		if inputReplacements != nil {
+	// Without replacements, each input derivation is written as it is,
+	// sorting its outputs only if they need it.
+	// With replacements, inputs with the same replacement are merged.
+	var inputs []replacedInput
+	if inputReplacements != nil {
+		inputs = make([]replacedInput, 0, len(d.InputDerivations))
+		for drvPath, outputs := range d.InputDerivations {
 			r, ok := inputReplacements[drvPath]
 			if !ok {
 				return nil, fmt.Errorf("no replacement for input derivation %s", drvPath)
 			}
-			key = r
+			inputs = append(inputs, replacedInput{r, outputs})
 		}
-		merged := append(inputs[key], outputs...)
-		slices.Sort(merged)
-		inputs[key] = slices.Compact(merged)
+		inputs = mergeReplacedInputs(inputs)
 	}
 
 	buf = append(buf, derivePrefix...)
@@ -370,24 +375,32 @@ func (d *Derivation) appendATerm(buf []byte, maskOutputs bool, inputReplacements
 	}
 	buf = append(buf, "],["...)
 
-	for i, path := range sortedKeys(inputs) {
-		if i > 0 {
+	if inputs != nil {
+		for i, in := range inputs {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '(')
+			buf = appendString(buf, in.replacement)
 			buf = append(buf, ',')
+			buf = appendStringList(buf, in.outputs)
+			buf = append(buf, ')')
 		}
-		buf = append(buf, '(')
-		buf = appendString(buf, path)
-		buf = append(buf, ',')
-		buf = appendStringList(buf, inputs[path])
-		buf = append(buf, ')')
+	} else {
+		for i, path := range sortedKeys(d.InputDerivations) {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '(')
+			buf = appendString(buf, string(path))
+			buf = append(buf, ',')
+			buf = appendStringList(buf, sortedUnique(d.InputDerivations[path]))
+			buf = append(buf, ')')
+		}
 	}
 	buf = append(buf, "],"...)
 
-	srcs := make([]string, len(d.InputSources))
-	for i, src := range d.InputSources {
-		srcs[i] = string(src)
-	}
-	slices.Sort(srcs)
-	buf = appendStringList(buf, slices.Compact(srcs))
+	buf = appendStringList(buf, sortedUnique(d.InputSources))
 	buf = append(buf, ',')
 	buf = appendString(buf, d.Platform)
 	buf = append(buf, ',')
@@ -416,13 +429,13 @@ func (d *Derivation) appendATerm(buf []byte, maskOutputs bool, inputReplacements
 	return buf, nil
 }
 
-func appendStringList(buf []byte, list []string) []byte {
+func appendStringList[S ~string](buf []byte, list []S) []byte {
 	buf = append(buf, '[')
 	for i, s := range list {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = appendString(buf, s)
+		buf = appendString(buf, string(s))
 	}
 	return append(buf, ']')
 }
@@ -430,10 +443,16 @@ func appendStringList(buf []byte, list []string) []byte {
 // appendString appends s as a quoted string, escaping it as Nix does.
 func appendString(buf []byte, s string) []byte {
 	buf = append(buf, '"')
+	start := 0
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; c {
-		case '"', '\\':
-			buf = append(buf, '\\', c)
+		c := s[i]
+		if !needsEscape[c] {
+			continue
+		}
+		// Copy the run of bytes before c at once.
+		buf = append(buf, s[start:i]...)
+		start = i + 1
+		switch c {
 		case '\n':
 			buf = append(buf, '\\', 'n')
 		case '\r':
@@ -441,10 +460,90 @@ func appendString(buf []byte, s string) []byte {
 		case '\t':
 			buf = append(buf, '\\', 't')
 		default:
-			buf = append(buf, c)
+			buf = append(buf, '\\', c)
 		}
 	}
+	buf = append(buf, s[start:]...)
 	return append(buf, '"')
+}
+
+// needsEscape marks the bytes appendString escapes.
+var needsEscape = [256]bool{'"': true, '\\': true, '\n': true, '\r': true, '\t': true}
+
+// atermSize returns the length of the derivation's ATerm
+// when no string needs escaping, a close estimate otherwise.
+func (d *Derivation) atermSize() int {
+	// Each string is quoted and followed by a separator.
+	const perString = len(`"",`)
+	n := len(derivePrefix) + len("[],[],[],,,[],[])")
+	for name, o := range d.Outputs {
+		n += len("(),") + len(name) + len(o.Path) + len(o.HashAlgorithm) + len(o.Hash) + 4*perString
+	}
+	for path, outputs := range d.InputDerivations {
+		n += len("(,[]),") + len(path) + perString
+		for _, o := range outputs {
+			n += len(o) + perString
+		}
+	}
+	for _, src := range d.InputSources {
+		n += len(src) + perString
+	}
+	n += len(d.Platform) + len(d.Builder) + 2*perString
+	for _, arg := range d.Arguments {
+		n += len(arg) + perString
+	}
+	for k, v := range d.Env {
+		n += len("(),") + len(k) + len(v) + 2*perString
+	}
+	return n
+}
+
+// replacedInput is an input derivation's replacement and the outputs used.
+type replacedInput struct {
+	replacement string
+	outputs     []string
+}
+
+// mergeReplacedInputs sorts inputs by replacement, merging the outputs of
+// inputs with the same replacement and sorting each input's outputs.
+func mergeReplacedInputs(inputs []replacedInput) []replacedInput {
+	slices.SortFunc(inputs, func(a, b replacedInput) int {
+		return strings.Compare(a.replacement, b.replacement)
+	})
+	merged := inputs[:0]
+	for i := 0; i < len(inputs); {
+		j := i + 1
+		for j < len(inputs) && inputs[j].replacement == inputs[i].replacement {
+			j++
+		}
+		in := inputs[i]
+		if j-i == 1 {
+			in.outputs = sortedUnique(in.outputs)
+		} else {
+			var outputs []string
+			for _, other := range inputs[i:j] {
+				outputs = append(outputs, other.outputs...)
+			}
+			slices.Sort(outputs)
+			in.outputs = slices.Compact(outputs)
+		}
+		merged = append(merged, in)
+		i = j
+	}
+	return merged
+}
+
+// sortedUnique returns list sorted without duplicates,
+// copying it only if it is not already.
+func sortedUnique[S ~string](list []S) []S {
+	for i := 1; i < len(list); i++ {
+		if list[i-1] >= list[i] {
+			list = slices.Clone(list)
+			slices.Sort(list)
+			return slices.Compact(list)
+		}
+	}
+	return list
 }
 
 func sortedKeys[K ~string, V any](m map[K]V) []K {

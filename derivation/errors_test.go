@@ -164,3 +164,26 @@ func TestCalculateDrvReplacementErrors(t *testing.T) {
 		t.Errorf("InputReplacements with an input with no outputs = %v; want an error naming %s", err, input)
 	}
 }
+
+func TestInputReplacementsLookupReturnsNil(t *testing.T) {
+	d := minimal()
+	d.InputDerivations["/nix/store/0hm2f1psjpcwg8fijsmr4wwxrx59s092-bar.drv"] = []string{"out"}
+	lookup := func(nix.StorePath) (*Derivation, error) { return nil, nil }
+	if _, err := d.InputReplacements(lookup); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("InputReplacements with a lookup returning nil = %v; want a not found error", err)
+	}
+}
+
+func TestMakeStorePathRejectsSlash(t *testing.T) {
+	// A name with a slash must not produce a path to some other object.
+	name := "x/" + strings.Repeat("0", 32) + "-y"
+	if p, err := makeStorePath(nix.DefaultStoreDirectory, "text", strings.Repeat("0", 64), name); err == nil {
+		t.Errorf("makeStorePath(name %q) = %s; want error", name, p)
+	}
+	for _, dir := range []nix.StoreDirectory{"/nix/store", "/"} {
+		p, err := makeStorePath(dir, "text", strings.Repeat("0", 64), "ok")
+		if err != nil || p.Dir() != dir {
+			t.Errorf("makeStorePath(%s) = %s, %v", dir, p, err)
+		}
+	}
+}

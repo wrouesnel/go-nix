@@ -651,6 +651,7 @@ func BenchmarkReadDerivation(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.ReportAllocs()
 	b.SetBytes(int64(len(data)))
 	for i := 0; i < b.N; i++ {
 		if _, err := ReadDerivation(bytes.NewReader(data)); err != nil {
@@ -661,6 +662,7 @@ func BenchmarkReadDerivation(b *testing.B) {
 
 func BenchmarkMarshalText(b *testing.B) {
 	drv, data := readFixture(b, "cl5fr6hlr6hdqza2vgb9qqy5s26wls8i-jq-1.6.drv")
+	b.ReportAllocs()
 	b.SetBytes(int64(len(data)))
 	for i := 0; i < b.N; i++ {
 		if _, err := drv.MarshalText(); err != nil {

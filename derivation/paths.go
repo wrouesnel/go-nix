@@ -14,10 +14,23 @@ import (
 // makeStorePath computes a store path the way Nix's makeStorePath does:
 // from the fingerprint "<typ>:sha256:<hashHex>:<dir>:<name>".
 func makeStorePath(dir nix.StoreDirectory, typ, hashHex, name string) (nix.StorePath, error) {
-	fingerprint := sha256.Sum256([]byte(typ + ":sha256:" + hashHex + ":" + string(dir) + ":" + name))
+	if strings.Contains(name, "/") {
+		return "", fmt.Errorf("store path name %q contains a slash", name)
+	}
+	var stack [256]byte
+	fp := append(stack[:0], typ...)
+	fp = append(fp, ":sha256:"...)
+	fp = append(fp, hashHex...)
+	fp = append(fp, ':')
+	fp = append(fp, dir...)
+	fp = append(fp, ':')
+	fp = append(fp, name...)
+	sum := sha256.Sum256(fp)
 	var compressed [20]byte
-	nix.CompressHash(compressed[:], fingerprint[:])
-	return dir.Object(nixbase32.EncodeToString(compressed[:]) + "-" + name)
+	nix.CompressHash(compressed[:], sum[:])
+	var digest [32]byte
+	nixbase32.Encode(digest[:], compressed[:])
+	return nix.ParseStorePath(string(dir) + "/" + string(digest[:]) + "-" + name)
 }
 
 func sha256Hex(s []byte) string {
@@ -81,7 +94,7 @@ func (d *Derivation) CalculateDrvReplacement(inputReplacements map[nix.StorePath
 		if inputReplacements == nil {
 			inputReplacements = map[nix.StorePath]string{}
 		}
-		aterm, err := d.appendATerm(nil, false, inputReplacements)
+		aterm, err := d.appendATerm(make([]byte, 0, d.atermSize()), false, inputReplacements)
 		if err != nil {
 			return "", err
 		}
@@ -137,7 +150,7 @@ func (d *Derivation) CalculateOutputPaths(dir nix.StoreDirectory, inputReplaceme
 		if inputReplacements == nil {
 			inputReplacements = map[nix.StorePath]string{}
 		}
-		aterm, err := d.appendATerm(nil, true, inputReplacements)
+		aterm, err := d.appendATerm(make([]byte, 0, d.atermSize()), true, inputReplacements)
 		if err != nil {
 			return nil, fmt.Errorf("output paths: %w", err)
 		}
@@ -178,6 +191,9 @@ func (d *Derivation) InputReplacements(lookup func(nix.StorePath) (*Derivation, 
 		drv, err := lookup(path)
 		if err != nil {
 			return "", fmt.Errorf("input derivation %s: %w", path, err)
+		}
+		if drv == nil {
+			return "", fmt.Errorf("input derivation %s: not found", path)
 		}
 		var inputs map[nix.StorePath]string
 		if kind, _ := drv.Type(); kind != FixedOutput {
