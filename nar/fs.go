@@ -1,6 +1,7 @@
 package nar
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -59,7 +60,21 @@ func (fsys *FS) Stat(name string) (fs.FileInfo, error) {
 	return inode.FileInfo(), nil
 }
 
+// maxSymlinks is the most symbolic links find follows when resolving a path,
+// matching Linux's limit.
+const maxSymlinks = 40
+
+// errSymlinkLoop is returned when resolving a path follows too many symbolic links.
+var errSymlinkLoop = errors.New("too many levels of symbolic links")
+
 func (fsys *FS) find(path string) (*ListingNode, error) {
+	followed := 0
+	return fsys.findFollowing(path, &followed)
+}
+
+// findFollowing resolves path, counting the symbolic links it follows in *followed
+// so that cycles end in an error instead of unbounded recursion.
+func (fsys *FS) findFollowing(path string, followed *int) (*ListingNode, error) {
 	if !fs.ValidPath(path) {
 		return nil, fs.ErrInvalid
 	}
@@ -85,13 +100,16 @@ func (fsys *FS) find(path string) (*ListingNode, error) {
 			if slashpath.IsAbs(next.LinkTarget) {
 				return nil, fmt.Errorf("cannot resolve symlink to %s", next.LinkTarget)
 			}
+			*followed++
+			if *followed > maxSymlinks {
+				return nil, errSymlinkLoop
+			}
 			parent := curr.Path
 			if parent == "" {
 				parent = "."
 			}
-			// TODO(soon): Prevent cycles.
 			var err error
-			next, err = fsys.find(slashpath.Join(parent, next.LinkTarget))
+			next, err = fsys.findFollowing(slashpath.Join(parent, next.LinkTarget), followed)
 			if err != nil {
 				return nil, err
 			}
@@ -111,7 +129,7 @@ func (fsys *FS) ReadLink(name string) (string, error) {
 	parentNode := &fsys.ls.Root
 	if parent != "" {
 		var err error
-		parentNode, err = fsys.find(parent)
+		parentNode, err = fsys.find(strings.TrimSuffix(parent, "/"))
 		if err != nil {
 			return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
 		}

@@ -89,6 +89,7 @@ func (ls *Listing) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON decodes a listing from JSON.
+// On error, ls is unchanged.
 func (ls *Listing) UnmarshalJSON(data []byte) error {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(data, &object); err != nil {
@@ -112,11 +113,11 @@ func (ls *Listing) UnmarshalJSON(data []byte) error {
 	if len(object["root"]) == 0 {
 		return fmt.Errorf("unmarshal nar listing: missing root")
 	}
-	ls.Root = ListingNode{}
-	if err := ls.Root.unmarshal("", object["root"]); err != nil {
+	var root ListingNode
+	if err := root.unmarshal("", object["root"]); err != nil {
 		return fmt.Errorf("unmarshal nar listing: %v", err)
 	}
-
+	ls.Root = root
 	return nil
 }
 
@@ -153,13 +154,15 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			nameJSON, err := json.Marshal(name)
-			if err != nil {
-				return dst, fmt.Errorf("marshal nar listing: entries: %v", err)
-			}
+			nameJSON, _ := json.Marshal(name) // Marshaling a string cannot fail.
 			dst = append(dst, nameJSON...)
 			dst = append(dst, ':')
-			dst, err = node.Entries[name].marshal(dst)
+			child := node.Entries[name]
+			if child == nil {
+				return nil, fmt.Errorf("marshal nar listing: entry %q is nil", name)
+			}
+			var err error
+			dst, err = child.marshal(dst)
 			if err != nil {
 				return nil, err
 			}
@@ -171,11 +174,8 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 		if node.LinkTarget == "" {
 			return dst, fmt.Errorf("marshal nar listing: symlink target empty")
 		}
-		targetString, err := json.Marshal(node.LinkTarget)
-		if err != nil {
-			return dst, fmt.Errorf("marshal nar listing: target: %v", err)
-		}
-		dst = append(dst, targetString...)
+		targetJSON, _ := json.Marshal(node.LinkTarget) // Marshaling a string cannot fail.
+		dst = append(dst, targetJSON...)
 	default:
 		return dst, fmt.Errorf("marshal nar listing: unknown type %v", node.Mode)
 	}
@@ -183,10 +183,9 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
+// unmarshal decodes a node at path, which the caller has built from
+// validated names.
 func (node *ListingNode) unmarshal(path string, data []byte) error {
-	if err := ValidatePath(path); err != nil {
-		return err
-	}
 	node.Path = path
 
 	var object map[string]json.RawMessage
