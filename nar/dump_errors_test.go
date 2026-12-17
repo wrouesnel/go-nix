@@ -238,7 +238,7 @@ func TestDumperErrors(t *testing.T) {
 		},
 		{
 			name: "DirNotReadable", path: "root",
-			fsys: func() *faultFS { return &faultFS{plainDirs: true} },
+			fsys:   func() *faultFS { return &faultFS{plainDirs: true} },
 			substr: "not implemented",
 		},
 		{
