@@ -214,7 +214,6 @@ func TestReaderSpecificErrors(t *testing.T) {
 		"EntryNameDotDot":   join(cat(Magic), dir(entry("..", file))),
 		"EntryNameEmpty":    join(cat(Magic), dir(entry("", file))),
 		"EntryNameNul":      join(cat(Magic), dir(entry("a\x00", file))),
-		"EntryNameUTF8":     join(cat(Magic), dir(entry("\xff", file))),
 		"EntryNoNode":       join(cat(Magic), cat("(", "type", "directory", "entry", "(", "name", "a", "type")),
 		"EntryBadNode":      join(cat(Magic), cat("(", "type", "directory", "entry", "(", "name", "a", "node", "(", "type", "fifo")),
 		"EntryNotClosed":    join(cat(Magic), dir(join(cat("entry", "(", "name", "a", "node"), file, cat("(")))),

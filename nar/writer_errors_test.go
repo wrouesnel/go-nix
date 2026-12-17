@@ -194,6 +194,7 @@ type fakeFile struct {
 	pos                   int64
 	seekErr, truncateErr  error
 	failSeekAfterTruncate bool
+	failSeekEnd           bool // only seeking to the end fails
 	truncated             bool
 }
 
@@ -212,7 +213,7 @@ func (f *fakeFile) Truncate(size int64) error {
 }
 
 func (f *fakeFile) Seek(offset int64, whence int) (int64, error) {
-	if f.seekErr != nil && (!f.failSeekAfterTruncate || f.truncated) {
+	if f.seekErr != nil && (!f.failSeekAfterTruncate || f.truncated) && (!f.failSeekEnd || whence == io.SeekEnd) {
 		return 0, f.seekErr
 	}
 	if whence == io.SeekStart {
@@ -227,6 +228,7 @@ func TestWriterTruncateErrors(t *testing.T) {
 		"Seek":              {seekErr: sentinel},
 		"Truncate":          {truncateErr: sentinel},
 		"SeekAfterTruncate": {seekErr: sentinel, failSeekAfterTruncate: true},
+		"SeekEnd":           {seekErr: sentinel, failSeekEnd: true},
 	}
 	for name, f := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -258,7 +260,7 @@ func TestValidatePath(t *testing.T) {
 			t.Errorf("ValidatePath(%q) = %v", good, err)
 		}
 	}
-	for _, bad := range []string{"/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\x00b", "\xff"} {
+	for _, bad := range []string{"/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\x00b", strings.Repeat("a/", PathMaxLen/2) + "ab"} {
 		if err := ValidatePath(bad); err == nil {
 			t.Errorf("ValidatePath(%q) = <nil>", bad)
 		}

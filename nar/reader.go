@@ -184,6 +184,9 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("nar: directory: entry name: %w", err)
 		}
+		if len(nr.dir)+len("/")+len(nameBytes) > PathMaxLen {
+			return nil, fmt.Errorf("nar: directory: path of %q in %.40q... longer than %d bytes", nameBytes, nr.dir, PathMaxLen)
+		}
 		// Build the path in one allocation; the name is its last element.
 		var path string
 		if nr.dir == "" {
@@ -314,6 +317,10 @@ func (nr *Reader) node(hdr *Header) error {
 		hdr.LinkTarget = string(target)
 		if err != nil {
 			return fmt.Errorf("symlink target: %w", err)
+		}
+		if len(target) == 0 {
+			// No file system can hold an empty symlink target.
+			return errors.New("symlink target empty")
 		}
 		hdr.Size = int64(len(hdr.LinkTarget))
 		hdr.Mode = modeSymlink

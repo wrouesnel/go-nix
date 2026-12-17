@@ -20,6 +20,8 @@ type faultFS struct {
 	failRead    map[string]bool        // Read of these files fails
 	failInfo    map[string]bool        // DirEntry.Info of these entries fails
 	infoMode    map[string]fs.FileMode // DirEntry.Info of these entries reports this mode
+	failStat    map[string]bool        // Stat of these opened files fails
+	plainDirs   bool                   // opened directories cannot be read
 }
 
 var errFault = errors.New("injected fault")
@@ -29,6 +31,11 @@ func (f *faultFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: errFault}
 	}
 	entries, err := f.MapFS.ReadDir(name)
+	return f.wrapEntries(name, entries), err
+}
+
+// wrapEntries makes entries of the directory name subject to the faults.
+func (f *faultFS) wrapEntries(name string, entries []fs.DirEntry) []fs.DirEntry {
 	for i, ent := range entries {
 		p := ent.Name()
 		if name != "." {
@@ -36,7 +43,7 @@ func (f *faultFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		}
 		entries[i] = faultEntry{ent, f, p}
 	}
-	return entries, err
+	return entries
 }
 
 func (f *faultFS) Open(name string) (fs.File, error) {
@@ -44,13 +51,44 @@ func (f *faultFS) Open(name string) (fs.File, error) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: errFault}
 	}
 	file, err := f.MapFS.Open(name)
-	if err != nil || !f.failRead[name] {
+	if err != nil {
 		return file, err
 	}
-	return faultFile{file}, nil
+	if f.failStat[name] {
+		return statFailFile{file}, nil
+	}
+	if dir, ok := file.(fs.ReadDirFile); ok {
+		if f.plainDirs {
+			return struct{ fs.File }{dir}, nil
+		}
+		return faultDir{dir, f, name}, nil
+	}
+	if f.failRead[name] {
+		return faultFile{file}, nil
+	}
+	return file, nil
+}
+
+// faultDir is a directory opened from a faultFS.
+type faultDir struct {
+	fs.ReadDirFile
+	fsys *faultFS
+	name string
+}
+
+func (d faultDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	if d.fsys.failReadDir[d.name] {
+		return nil, &fs.PathError{Op: "readdir", Path: d.name, Err: errFault}
+	}
+	entries, err := d.ReadDirFile.ReadDir(n)
+	return d.fsys.wrapEntries(d.name, entries), err
 }
 
 type faultFile struct{ fs.File }
+
+type statFailFile struct{ fs.File }
+
+func (statFailFile) Stat() (fs.FileInfo, error) { return nil, errFault }
 
 func (faultFile) Read([]byte) (int, error) { return 0, errFault }
 
@@ -189,26 +227,26 @@ func TestDumperErrors(t *testing.T) {
 			want: errFault,
 		},
 		{
+			name: "RootInfoFails", path: "root/a.txt",
+			fsys: func() *faultFS { return &faultFS{failInfo: map[string]bool{"root/a.txt": true}} },
+			want: errFault,
+		},
+		{
+			name: "StatFails", path: "root",
+			fsys: func() *faultFS { return &faultFS{failStat: map[string]bool{"root/a.txt": true}} },
+			want: errFault,
+		},
+		{
+			name: "DirNotReadable", path: "root",
+			fsys: func() *faultFS { return &faultFS{plainDirs: true} },
+			substr: "not implemented",
+		},
+		{
 			name: "ModeChanged", path: "root",
 			fsys: func() *faultFS {
 				return &faultFS{infoMode: map[string]fs.FileMode{"root/a.txt": fs.ModeNamedPipe}}
 			},
 			substr: "changed mode",
-		},
-		{
-			name: "RootFiltered", path: "root",
-			dumper: Dumper{FilterFunc: func(string, fs.FileMode) bool { return false }},
-			substr: "entire path is excluded",
-		},
-		{
-			name: "RootFileFiltered", path: "root/a.txt",
-			dumper: Dumper{FilterFunc: func(string, fs.FileMode) bool { return false }},
-			substr: "entire path is excluded",
-		},
-		{
-			name: "RootSymlinkFiltered", path: "root/sub/link",
-			dumper: Dumper{FilterFunc: func(string, fs.FileMode) bool { return false }},
-			substr: "entire path is excluded",
 		},
 	}
 	for _, test := range tests {
@@ -250,7 +288,8 @@ func TestDumperFilter(t *testing.T) {
 		t.Errorf("entries = %s; want %s", got, want)
 	}
 	// A filtered directory is not descended into; paths are the file system paths.
-	if got, want := strings.Join(seen, ","), "root:d---------,root/a.txt:----------,root/empty:d---------,root/sub:d---------"; got != want {
+	// As in Nix, the root is not filtered.
+	if got, want := strings.Join(seen, ","), "root/a.txt:----------,root/empty:d---------,root/sub:d---------"; got != want {
 		t.Errorf("filter calls = %s; want %s", got, want)
 	}
 

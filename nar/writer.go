@@ -58,39 +58,30 @@ func NewWriter(w io.Writer) *Writer {
 //
 // For regular files, WriteHeader sets hdr.ContentOffset
 // to the offset in the archive where the file's contents begin.
-func (nw *Writer) WriteHeader(hdr *Header) (err error) {
+func (nw *Writer) WriteHeader(hdr *Header) error {
 	if nw.bw.err != nil {
 		return nw.bw.err
 	}
+
+	// Check everything that can fail before writing anything,
+	// so that a rejected header leaves the archive as it was.
 	if err := ValidatePath(hdr.Path); err != nil {
 		return fmt.Errorf("nar: %w", err)
+	}
+	if err := checkHeader(hdr); err != nil {
+		return err
 	}
 	if hdr.Path == "" && (nw.state == writerStateFile || nw.state == writerStateSpecial) {
 		// Without this check, the root would be written again inside itself,
 		// producing a corrupt archive.
 		return fmt.Errorf("nar: root file system object already written")
 	}
-
+	lastPath, lastPathDir := nw.lastPath, nw.lastPathDir
 	switch nw.state {
-	case writerStateInit:
-		nw.bw.string(Magic)
-		nw.state = writerStateRoot
-		fallthrough
-	case writerStateRoot:
+	case writerStateInit, writerStateRoot:
 		if hdr.Path != "" {
-			nw.bw.string("(")
-			nw.bw.string(TypeToken)
-			nw.bw.string(TypeDirectory)
-			nw.lastPath = ""
-			nw.lastPathDir = true
-		}
-
-		if err := nw.node(hdr); err != nil {
-			return err
-		}
-		if hdr.Path == "" && hdr.Mode.Type() == fs.ModeSymlink {
-			nw.state = writerStateEnd
-			return nil
+			// The root is an implicit directory.
+			lastPath, lastPathDir = "", true
 		}
 	case writerStateFile:
 		if nw.lastPath == "" {
@@ -99,33 +90,65 @@ func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 		if nw.remaining > 0 {
 			return fmt.Errorf("nar: %d bytes remaining on %s", nw.remaining, formatLastPath(nw.lastPath))
 		}
-		nw.finishFile()
-		nw.bw.string(")") // finish directory entry
-
-		if err := nw.node(hdr); err != nil {
-			return err
-		}
 	case writerStateSpecial:
-		if err := nw.node(hdr); err != nil {
-			return err
-		}
 	case writerStateEnd:
 		return fmt.Errorf("nar: root file system object already written")
 	default:
 		panic("unreachable")
 	}
-	return nil
-}
-
-func (nw *Writer) node(hdr *Header) error {
-	if hdr.Mode.IsRegular() && hdr.Size < 0 {
-		return fmt.Errorf("nar: %s: negative size", hdr.Path)
-	}
-
-	pop, newDirs, err := treeDelta(nw.lastPath, nw.lastPathDir, hdr.Path)
+	pop, newDirs, err := treeDelta(lastPath, lastPathDir, hdr.Path)
 	if err != nil {
 		return err
 	}
+
+	// From here on, only the underlying writer can fail,
+	// and bufWriter keeps its error.
+	switch nw.state {
+	case writerStateInit:
+		nw.bw.string(Magic)
+		fallthrough
+	case writerStateRoot:
+		if hdr.Path != "" {
+			nw.bw.string("(")
+			nw.bw.string(TypeToken)
+			nw.bw.string(TypeDirectory)
+		}
+	case writerStateFile:
+		nw.finishFile()
+		nw.bw.string(")") // finish directory entry
+	}
+	nw.node(hdr, pop, newDirs)
+	if hdr.Path == "" && hdr.Mode.Type() == fs.ModeSymlink {
+		nw.state = writerStateEnd
+	}
+	return nw.bw.err
+}
+
+// checkHeader returns an error if hdr cannot be written.
+func checkHeader(hdr *Header) error {
+	switch hdr.Mode.Type() {
+	case 0: // regular
+		if hdr.Size < 0 {
+			return fmt.Errorf("nar: %s: negative size", formatLastPath(hdr.Path))
+		}
+	case fs.ModeDir:
+	case fs.ModeSymlink:
+		if hdr.LinkTarget == "" {
+			return fmt.Errorf("nar: %s: empty symlink target", formatLastPath(hdr.Path))
+		}
+		if len(hdr.LinkTarget) > SymlinkTargetMaxLen {
+			return fmt.Errorf("nar: %s: symlink target longer than %d bytes", formatLastPath(hdr.Path), SymlinkTargetMaxLen)
+		}
+	default:
+		return fmt.Errorf("nar: %s: cannot support mode %v", formatLastPath(hdr.Path), hdr.Mode)
+	}
+	return nil
+}
+
+// node writes hdr's node, after closing pop directories
+// and opening the slash-separated directories newDirs,
+// as treeDelta computed them.
+func (nw *Writer) node(hdr *Header, pop int, newDirs string) {
 	for i := 0; i < pop; i++ {
 		nw.bw.string(")") // directory
 		nw.bw.string(")") // parent's entry
@@ -160,7 +183,8 @@ func (nw *Writer) node(hdr *Header) error {
 		nw.bw.string("(")
 		nw.bw.string(TypeToken)
 		nw.bw.string(TypeRegular)
-		if hdr.Mode&0o111 != 0 {
+		// Like Nix, use only the owner's executable bit.
+		if hdr.Mode&0o100 != 0 {
 			nw.bw.string(ExecutableToken)
 			nw.bw.string("")
 		}
@@ -178,14 +202,19 @@ func (nw *Writer) node(hdr *Header) error {
 		nw.bw.string(TypeToken)
 		nw.bw.string(TypeSymlink)
 		nw.bw.string(TargetToken)
+		// The target's bytes follow its 8-byte length.
+		targetOffset := nw.bw.off + int64(nw.bw.bufLen) + 8
 		nw.bw.string(hdr.LinkTarget)
 		nw.bw.string(")")
 		if hdr.Path != "" {
 			nw.bw.string(")")
 		}
 		nw.state = writerStateSpecial
-	default:
-		return fmt.Errorf("nar: %s: cannot support mode %v", hdr.Path, hdr.Mode)
+		nw.bw.flush()
+		hdr.ContentOffset = targetOffset
+		nw.lastPath = hdr.Path
+		nw.lastPathDir = false
+		return
 	}
 	nw.bw.flush()
 	// Update the header in memory so it has an accurate position of the start
@@ -193,7 +222,6 @@ func (nw *Writer) node(hdr *Header) error {
 	hdr.ContentOffset = nw.Offset()
 	nw.lastPath = hdr.Path
 	nw.lastPathDir = hdr.Mode.IsDir()
-	return nw.bw.err
 }
 
 // truncateSeeker is the set of operations [Writer.Truncate] needs from the
@@ -276,7 +304,19 @@ func (nw *Writer) Truncate(size int64) error {
 	if size > 0 {
 		pos, err := ts.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return fmt.Errorf("nar: truncate: %w", err)
+			// For example, a pipe.
+			return fmt.Errorf("%w: %w", ErrTruncateNotSupported, err)
+		}
+		end, err := ts.Seek(0, io.SeekEnd)
+		if err == nil && end != pos {
+			_, err = ts.Seek(pos, io.SeekStart)
+			if err == nil {
+				return fmt.Errorf("%w: position %d is not the end (%d)", ErrTruncateNotSupported, pos, end)
+			}
+		}
+		if err != nil {
+			nw.bw.err = fmt.Errorf("nar: truncate: %w", err)
+			return nw.bw.err
 		}
 		if err := ts.Truncate(pos + size); err != nil {
 			return fmt.Errorf("nar: truncate: %w", err)
@@ -599,10 +639,14 @@ func formatLastPath(s string) string {
 
 // ValidatePath reports whether origPath is a valid path inside a NAR:
 // empty (the root), or slash-separated names that each pass [ValidateFilename],
-// with no leading, trailing or repeated slashes.
+// with no leading, trailing or repeated slashes,
+// and at most [PathMaxLen] bytes long.
 func ValidatePath(origPath string) error {
 	if origPath == "" {
 		return nil
+	}
+	if len(origPath) > PathMaxLen {
+		return fmt.Errorf("path %.40q... longer than %d bytes", origPath, PathMaxLen)
 	}
 	path := origPath
 	for {

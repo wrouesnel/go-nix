@@ -186,7 +186,7 @@ func TestValidateFilename(t *testing.T) {
 			t.Errorf("ValidateFilename(%.20q) = %v", good, err)
 		}
 	}
-	for _, bad := range []string{"", ".", "..", "a/b", "a\x00", "\xff", strings.Repeat("x", EntryNameMaxLen+1)} {
+	for _, bad := range []string{"", ".", "..", "a/b", "a\x00", strings.Repeat("x", EntryNameMaxLen+1)} {
 		if err := ValidateFilename(bad); err == nil {
 			t.Errorf("ValidateFilename(%.20q) = <nil>", bad)
 		}

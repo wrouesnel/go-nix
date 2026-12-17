@@ -14,7 +14,6 @@ import (
 	"io/fs"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // Extension is the file extension for a file containing a Nix Archive.
@@ -32,9 +31,9 @@ type Header struct {
 	// except for the special case that the root of the archive is the empty string.
 	Path string
 	// Mode is the type of the file system object.
-	// During writing, the permission bits are largely ignored
-	// except the executable bits for a regular file:
-	// if any are non-zero, then the file will be marked as executable.
+	// During writing, the permission bits are ignored
+	// except the owner's executable bit (0o100) for a regular file:
+	// as in Nix, the file is marked as executable if it is set.
 	Mode fs.FileMode
 	// Size is the size of a regular file in bytes
 	// or the length of LinkTarget for a symlink.
@@ -50,7 +49,7 @@ type Header struct {
 	// The following Size bytes in the file are the regular file's content
 	// or the symlink's target.
 	//
-	// This field is ignored by [Writer.WriteHeader].
+	// [Writer.WriteHeader] ignores this field's value and sets it.
 	ContentOffset int64
 }
 
@@ -106,9 +105,15 @@ const (
 	NodeToken  = "node"
 )
 
+// Limits on the lengths of names, symlink targets and paths in a NAR.
+// They are Linux's limits, so a NAR within them can be unpacked there.
+// Readers and writers enforce them, which also bounds the memory used
+// to hold the paths of a hostile, deeply nested archive.
 const (
 	EntryNameMaxLen     = 255
 	SymlinkTargetMaxLen = 4095
+	// PathMaxLen is the longest path, such as "a/b/c", inside a NAR.
+	PathMaxLen = 4095
 )
 
 const StringAlign = 8
@@ -132,9 +137,6 @@ func ValidateFilename(name string) error {
 	}
 	if len(name) > EntryNameMaxLen {
 		return fmt.Errorf("filename longer than %d characters", EntryNameMaxLen)
-	}
-	if !utf8.ValidString(name) {
-		return fmt.Errorf("filename is not UTF-8")
 	}
 	if name == "." || name == ".." {
 		return fmt.Errorf("filename %q is reserved", name)

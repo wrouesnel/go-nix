@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ListingExtension is the file extension for a file containing NAR listing JSON.
@@ -169,6 +170,10 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
+			if !utf8.ValidString(name) {
+				// JSON would replace the invalid bytes, naming another file.
+				return nil, fmt.Errorf("marshal nar listing: entry name %q is not UTF-8", name)
+			}
 			dst = appendJSONString(dst, name)
 			dst = append(dst, ':')
 			child := node.Entries[name]
@@ -187,6 +192,9 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 		dst = append(dst, `","target":`...)
 		if node.LinkTarget == "" {
 			return dst, fmt.Errorf("marshal nar listing: symlink target empty")
+		}
+		if !utf8.ValidString(node.LinkTarget) {
+			return dst, fmt.Errorf("marshal nar listing: symlink target %q is not UTF-8", node.LinkTarget)
 		}
 		dst = appendJSONString(dst, node.LinkTarget)
 	default:
@@ -258,6 +266,9 @@ func (node *ListingNode) fromJSON(path string, j *listingNodeJSON) error {
 			}
 			childPath := name
 			if path != "" {
+				if len(path)+len("/")+len(name) > PathMaxLen {
+					return fmt.Errorf("path of %q in %.40q... longer than %d bytes", name, path, PathMaxLen)
+				}
 				childPath = path + "/" + name
 			}
 			newNode := new(ListingNode)

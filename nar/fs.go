@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	slashpath "path"
 	"slices"
 	"strings"
@@ -19,8 +20,61 @@ type FS struct {
 // NewFS returns a new [FS] from a NAR listing
 // and a random access reader to the NAR file.
 // The listing should not be modified while the returned FS is in use.
+//
+// NewFS returns an error if the listing is inconsistent: a nil entry,
+// an unknown file type, or a regular file whose contents have a negative
+// size or offset or would end past the end of the NAR.
+// It can check the end only if r has a Size() int64 method,
+// as [*bytes.Reader] and [*io.SectionReader] do,
+// or a Stat method, as [*os.File] does.
+// A listing from an untrusted source may still point a file's contents
+// at other parts of the NAR; [List] produces listings that do not.
 func NewFS(r io.ReaderAt, ls *Listing) (*FS, error) {
+	narSize := int64(-1)
+	switch r := r.(type) {
+	case interface{ Size() int64 }:
+		narSize = r.Size()
+	case interface{ Stat() (fs.FileInfo, error) }:
+		if info, err := r.Stat(); err == nil && info.Mode().IsRegular() {
+			narSize = info.Size()
+		}
+	}
+	if err := checkListing(&ls.Root, narSize); err != nil {
+		return nil, fmt.Errorf("nar: new fs: %w", err)
+	}
 	return &FS{r, ls}, nil
+}
+
+// checkListing returns an error if the listing rooted at root
+// is inconsistent, as described by [NewFS].
+// narSize is the size of the NAR, or -1 if it is unknown.
+func checkListing(root *ListingNode, narSize int64) error {
+	stack := []*ListingNode{root}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch node.Mode.Type() {
+		case 0: // regular
+			if node.Size < 0 || node.ContentOffset < 0 {
+				return fmt.Errorf("%s: negative size or offset", formatLastPath(node.Path))
+			}
+			if node.Size > math.MaxInt64-node.ContentOffset ||
+				(narSize >= 0 && node.ContentOffset+node.Size > narSize) {
+				return fmt.Errorf("%s: contents end past the end of the NAR", formatLastPath(node.Path))
+			}
+		case fs.ModeDir:
+			for name, child := range node.Entries {
+				if child == nil {
+					return fmt.Errorf("%s: entry %q is nil", formatLastPath(node.Path), name)
+				}
+				stack = append(stack, child)
+			}
+		case fs.ModeSymlink:
+		default:
+			return fmt.Errorf("%s: unknown file type %v", formatLastPath(node.Path), node.Mode)
+		}
+	}
+	return nil
 }
 
 // Open opens the named file.
