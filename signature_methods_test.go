@@ -183,7 +183,9 @@ func TestSignVerifyErrors(t *testing.T) {
 	// Any change to a fingerprinted field invalidates the signature.
 	tampered := []func(*NARInfo){
 		func(i *NARInfo) { i.NARSize++ },
-		func(i *NARInfo) { i.NARHash = mustParseHash(t, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80") },
+		func(i *NARInfo) {
+			i.NARHash = mustParseHash(t, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80")
+		},
 		func(i *NARInfo) { i.References = i.References[:1] },
 		func(i *NARInfo) { i.StorePath = "/nix/store/0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0" },
 	}
@@ -237,7 +239,9 @@ func TestWriteFingerprint(t *testing.T) {
 		func(i *NARInfo) { i.NARSize = -1 },
 		func(i *NARInfo) { i.References = []StorePath{""} },
 		func(i *NARInfo) { i.References = []StorePath{"/nix/store/bad"} },
-		func(i *NARInfo) { i.References = []StorePath{"/opt/store/0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0"} },
+		func(i *NARInfo) {
+			i.References = []StorePath{"/opt/store/0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0"}
+		},
 	}
 	for i, modify := range invalid {
 		info2 := testNARInfo(t)
@@ -278,14 +282,16 @@ func TestNARInfoValidation(t *testing.T) {
 		t.Fatalf("test NARInfo is invalid: %v", testNARInfo(t).validate())
 	}
 	invalid := map[string]func(*NARInfo){
-		"NoURL":                 func(i *NARInfo) { i.URL = "" },
-		"URLNewline":            func(i *NARInfo) { i.URL = "x.nar\nSig: forged:AAAA" },
-		"URLCarriageReturn":     func(i *NARInfo) { i.URL = "x.nar\r" },
-		"SystemNewline":         func(i *NARInfo) { i.System = "x86_64-linux\nCA: x" },
-		"UnknownCompression":    func(i *NARInfo) { i.Compression = "rar" },
-		"NegativeFileSize":      func(i *NARInfo) { i.FileSize = -1 },
-		"NoCompressionSize":     func(i *NARInfo) { i.FileSize = i.NARSize + 1 },
-		"NoCompressionHash":     func(i *NARInfo) { i.FileHash = mustParseHash(t, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80") },
+		"NoURL":              func(i *NARInfo) { i.URL = "" },
+		"URLNewline":         func(i *NARInfo) { i.URL = "x.nar\nSig: forged:AAAA" },
+		"URLCarriageReturn":  func(i *NARInfo) { i.URL = "x.nar\r" },
+		"SystemNewline":      func(i *NARInfo) { i.System = "x86_64-linux\nCA: x" },
+		"UnknownCompression": func(i *NARInfo) { i.Compression = "rar" },
+		"NegativeFileSize":   func(i *NARInfo) { i.FileSize = -1 },
+		"NoCompressionSize":  func(i *NARInfo) { i.FileSize = i.NARSize + 1 },
+		"NoCompressionHash": func(i *NARInfo) {
+			i.FileHash = mustParseHash(t, "sha256:0yzhigwjl6bws649vcs2asa4lbs8hg93hyix187gc7s7a74w5h80")
+		},
 		"DeriverOtherDirectory": func(i *NARInfo) { i.Deriver = "/opt/store/ib3sh3pcz10wsmavxvkdbayhqivbghlq-hello-2.12.1.drv" },
 		"NoNARHash":             func(i *NARInfo) { i.NARHash = Hash{} },
 	}

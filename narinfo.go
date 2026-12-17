@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -159,52 +159,45 @@ func (info *NARInfo) validate() error {
 // WriteFingerprint writes the store object's "fingerprint" to the given writer.
 // The fingerprint is the string used for signing.
 func (info *NARInfo) WriteFingerprint(w io.Writer) error {
-	if err := info.validateForFingerprint(); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint: %v", err)
+	buf, err := info.appendFingerprint(nil)
+	if err != nil {
+		return err
 	}
-
-	if _, err := io.WriteString(w, "1;"); err != nil {
+	if _, err := w.Write(buf); err != nil {
 		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
 	}
-	if _, err := io.WriteString(w, string(info.StorePath)); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-	if _, err := io.WriteString(w, ";"); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-	if _, err := io.WriteString(w, info.NARHash.Base32()); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-	if _, err := io.WriteString(w, ";"); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-	if _, err := io.WriteString(w, strconv.FormatInt(info.NARSize, 10)); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-	if _, err := io.WriteString(w, ";"); err != nil {
-		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-	}
-
-	sortedRefs := append([]StorePath(nil), info.References...)
-	sort.Slice(sortedRefs, func(i, j int) bool {
-		return sortedRefs[i] < sortedRefs[j]
-	})
-	for i, ref := range sortedRefs {
-		if i > 0 {
-			if ref == sortedRefs[i-1] {
-				// Deduplicate on-the-fly.
-				continue
-			}
-			if _, err := io.WriteString(w, ","); err != nil {
-				return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-			}
-		}
-		if _, err := io.WriteString(w, string(ref)); err != nil {
-			return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
-		}
-	}
-
 	return nil
+}
+
+// appendFingerprint appends the store object's fingerprint to dst:
+// "1;<store path>;<nar hash>;<nar size>;<sorted, deduplicated references>".
+func (info *NARInfo) appendFingerprint(dst []byte) ([]byte, error) {
+	if err := info.validateForFingerprint(); err != nil {
+		return dst, fmt.Errorf("compute nix store object fingerprint: %v", err)
+	}
+	dst = append(dst, "1;"...)
+	dst = append(dst, info.StorePath...)
+	dst = append(dst, ';')
+	dst = info.NARHash.appendBase32(dst)
+	dst = append(dst, ';')
+	dst = strconv.AppendInt(dst, info.NARSize, 10)
+	dst = append(dst, ';')
+
+	refs := info.References
+	if !slices.IsSorted(refs) {
+		refs = slices.Clone(refs)
+		slices.Sort(refs)
+	}
+	for i, ref := range refs {
+		if i > 0 {
+			if ref == refs[i-1] {
+				continue // Deduplicate on the fly.
+			}
+			dst = append(dst, ',')
+		}
+		dst = append(dst, ref...)
+	}
+	return dst, nil
 }
 
 // unknownDeriver is the Deriver value some binary caches use
@@ -213,15 +206,36 @@ const unknownDeriver = "unknown-deriver"
 
 // UnmarshalText decodes a .narinfo file.
 // A Deriver of "unknown-deriver" is treated as no deriver, as Nix does.
-func (info *NARInfo) UnmarshalText(src []byte) (err error) {
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("unmarshal narinfo: %v", err)
-		}
-	}()
+// It returns an error if a field other than Sig appears more than once.
+// On error, info is unchanged.
+func (info *NARInfo) UnmarshalText(src []byte) error {
+	parsed := new(NARInfo)
+	if err := parsed.unmarshalText(src); err != nil {
+		return fmt.Errorf("unmarshal narinfo: %v", err)
+	}
+	*info = *parsed
+	return nil
+}
 
+// narInfoFields maps the narinfo fields that may appear only once
+// to a bit, for detecting duplicates.
+var narInfoFields = map[string]uint16{
+	"StorePath":   1 << 0,
+	"URL":         1 << 1,
+	"Compression": 1 << 2,
+	"FileHash":    1 << 3,
+	"FileSize":    1 << 4,
+	"NarHash":     1 << 5,
+	"NarSize":     1 << 6,
+	"References":  1 << 7,
+	"Deriver":     1 << 8,
+	"System":      1 << 9,
+	"CA":          1 << 10,
+}
+
+func (info *NARInfo) unmarshalText(src []byte) error {
 	newline := []byte("\n")
-	*info = NARInfo{}
+	var seen uint16
 	var references [][]byte
 	var referencesLineno int
 	var deriverObject string
@@ -245,11 +259,15 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 		value := src[:i]
 		src = src[i+1:]
 
+		if bit := narInfoFields[key]; bit != 0 {
+			if seen&bit != 0 {
+				return fmt.Errorf("line %d: duplicate %s", lineno, key)
+			}
+			seen |= bit
+		}
+
 		switch key {
 		case "StorePath":
-			if info.StorePath != "" {
-				return fmt.Errorf("line %d: duplicate StorePath", lineno)
-			}
 			if len(value) == 0 {
 				return fmt.Errorf("line %d: empty StorePath", lineno)
 			}
@@ -259,14 +277,8 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 				return fmt.Errorf("line %d: %v", lineno, err)
 			}
 		case "URL":
-			if info.URL != "" {
-				return fmt.Errorf("line %d: duplicate URL", lineno)
-			}
 			info.URL = string(value)
 		case "Compression":
-			if info.Compression != "" {
-				return fmt.Errorf("line %d: duplicate Compression", lineno)
-			}
 			info.Compression = CompressionType(value)
 			if info.Compression == "" {
 				return fmt.Errorf("line %d: empty Compression", lineno)
@@ -275,16 +287,10 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 				return fmt.Errorf("line %d: unknown compression %q", lineno, info.Compression)
 			}
 		case "FileHash":
-			if !info.FileHash.IsZero() {
-				return fmt.Errorf("line %d: duplicate FileHash", lineno)
-			}
 			if err := info.FileHash.UnmarshalText(value); err != nil {
 				return fmt.Errorf("line %d: FileHash: %v", lineno, err)
 			}
 		case "FileSize":
-			if info.FileSize > 0 {
-				return fmt.Errorf("line %d: duplicate FileSize", lineno)
-			}
 			var err error
 			info.FileSize, err = strconv.ParseInt(string(value), 10, 64)
 			if err != nil {
@@ -294,16 +300,10 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 				return fmt.Errorf("line %d: FileSize is non-positive", lineno)
 			}
 		case "NarHash":
-			if !info.NARHash.IsZero() {
-				return fmt.Errorf("line %d: duplicate NarHash", lineno)
-			}
 			if err := info.NARHash.UnmarshalText(value); err != nil {
 				return fmt.Errorf("line %d: NarHash: %v", lineno, err)
 			}
 		case "NarSize":
-			if info.NARSize > 0 {
-				return fmt.Errorf("line %d: duplicate NarSize", lineno)
-			}
 			var err error
 			info.NARSize, err = strconv.ParseInt(string(value), 10, 64)
 			if err != nil {
@@ -313,21 +313,12 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 				return fmt.Errorf("line %d: NarSize is non-positive", lineno)
 			}
 		case "References":
-			if referencesLineno > 0 {
-				return fmt.Errorf("line %d: duplicate References", lineno)
-			}
 			references = bytes.Fields(value)
 			referencesLineno = lineno
 		case "Deriver":
-			if deriverLineno > 0 {
-				return fmt.Errorf("line %d: duplicate Deriver", lineno)
-			}
 			deriverObject = string(value)
 			deriverLineno = lineno
 		case "System":
-			if info.System != "" {
-				return fmt.Errorf("line %d: duplicate System", lineno)
-			}
 			info.System = string(value)
 		case "Sig":
 			sig := new(Signature)
@@ -336,9 +327,6 @@ func (info *NARInfo) UnmarshalText(src []byte) (err error) {
 			}
 			info.Sig = append(info.Sig, sig)
 		case "CA":
-			if !info.CA.IsZero() {
-				return fmt.Errorf("line %d: duplicate CA", lineno)
-			}
 			if err := info.CA.UnmarshalText(value); err != nil {
 				return fmt.Errorf("line %d: CA: %v", lineno, err)
 			}

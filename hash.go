@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 
 	"github.com/wrouesnel/go-nix/nixbase32"
 )
@@ -168,6 +169,19 @@ func base16Encode(dst, src []byte) {
 // prefixed by the hash type separated by a colon.
 func (h Hash) Base32() string {
 	return string(h.encode(true, nixbase32.EncodedLen, nixbase32.Encode))
+}
+
+// appendBase32 appends the result of [Hash.Base32] to dst.
+func (h Hash) appendBase32(dst []byte) []byte {
+	if h.typ == 0 {
+		return dst
+	}
+	dst = append(dst, h.typ.String()...)
+	dst = append(dst, ':')
+	n := nixbase32.EncodedLen(h.typ.Size())
+	dst = slices.Grow(dst, n)
+	nixbase32.Encode(dst[len(dst):len(dst)+n], h.hash[:h.typ.Size()])
+	return dst[:len(dst)+n]
 }
 
 // RawBase32 encodes the hash with base32.

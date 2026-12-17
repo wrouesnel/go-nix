@@ -48,8 +48,17 @@ func (info *CacheInfo) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText parses the binary cache information from a nix-cache-info file.
+// On error, info is unchanged.
 func (info *CacheInfo) UnmarshalText(data []byte) error {
-	*info = CacheInfo{StoreDirectory: DefaultStoreDirectory}
+	parsed := CacheInfo{StoreDirectory: DefaultStoreDirectory}
+	if err := parsed.unmarshalText(data); err != nil {
+		return err
+	}
+	*info = parsed
+	return nil
+}
+
+func (info *CacheInfo) unmarshalText(data []byte) error {
 	for lineIdx, line := range bytes.Split(data, []byte{'\n'}) {
 		lineno := lineIdx + 1
 		if len(bytes.TrimSpace(line)) == 0 {
@@ -62,7 +71,11 @@ func (info *CacheInfo) UnmarshalText(data []byte) error {
 		val := bytes.TrimSpace(line[i+1:])
 		switch string(line[:i]) {
 		case "StoreDir":
-			info.StoreDirectory = StoreDirectory(val)
+			dir, err := CleanStoreDirectory(string(val))
+			if err != nil {
+				return fmt.Errorf("unmarshal %s: line %d: StoreDir: %v", CacheInfoName, lineno, err)
+			}
+			info.StoreDirectory = dir
 		case "Priority":
 			var err error
 			info.Priority, err = strconv.Atoi(string(val))

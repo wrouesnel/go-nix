@@ -177,13 +177,13 @@ func (pk *PrivateKey) UnmarshalText(data []byte) error {
 
 // SignNARInfo signs the given [NARInfo] with the private key.
 func SignNARInfo(pk *PrivateKey, info *NARInfo) (*Signature, error) {
-	buf := new(bytes.Buffer)
-	if err := info.WriteFingerprint(buf); err != nil {
+	fingerprint, err := info.appendFingerprint(nil)
+	if err != nil {
 		return nil, fmt.Errorf("sign %s with %s: %v", info.StorePath, pk.name, err)
 	}
 	return &Signature{
 		name: pk.name,
-		data: ed25519.Sign(pk.data, buf.Bytes()),
+		data: ed25519.Sign(pk.data, fingerprint),
 	}, nil
 }
 
@@ -252,11 +252,11 @@ func VerifyNARInfo(trusted []*PublicKey, info *NARInfo, sig *Signature) error {
 		return fmt.Errorf("verify %s: key %s unknown", info.StorePath, sig.Name())
 	}
 
-	buf := new(bytes.Buffer)
-	if err := info.WriteFingerprint(buf); err != nil {
+	fingerprint, err := info.appendFingerprint(nil)
+	if err != nil {
 		return fmt.Errorf("verify %s: %v", info.StorePath, err)
 	}
-	if !ed25519.Verify(foundPub.data, buf.Bytes(), sig.data) {
+	if !ed25519.Verify(foundPub.data, fingerprint, sig.data) {
 		return fmt.Errorf("verify %s: signature for key %s is invalid", info.StorePath, sig.Name())
 	}
 	return nil

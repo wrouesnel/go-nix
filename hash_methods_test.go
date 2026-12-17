@@ -240,3 +240,15 @@ func TestCompressHash(t *testing.T) {
 		}
 	}
 }
+
+func TestHashAppendBase32(t *testing.T) {
+	if got := (Hash{}).appendBase32([]byte("x")); string(got) != "x" {
+		t.Errorf("zero appendBase32 = %q; want %q", got, "x")
+	}
+	for _, test := range hashTests {
+		h := mustParseHash(t, test.typ.String()+":"+test.base16)
+		if got, want := string(h.appendBase32([]byte("x"))), "x"+h.Base32(); got != want {
+			t.Errorf("appendBase32 = %q; want %q", got, want)
+		}
+	}
+}

@@ -85,7 +85,10 @@ func ParseContentAddress(s string) (ContentAddress, error) {
 	}
 	h, err := ParseHash(rest)
 	if err != nil {
-		return ContentAddress{}, fmt.Errorf("parse nix content address %q: %v", s, rest)
+		return ContentAddress{}, fmt.Errorf("parse nix content address %q: %v", s, err)
+	}
+	if method == textIngestionMethod && h.Type() != SHA256 {
+		return ContentAddress{}, fmt.Errorf("parse nix content address %q: text hash must be sha256", s)
 	}
 	return ContentAddress{method: method, hash: h}, nil
 }
@@ -139,10 +142,10 @@ func (ca ContentAddress) Equal(ca2 ContentAddress) bool {
 }
 
 // MarshalText formats the content address in the same way as [ContentAddress.String].
-// It returns an error if ca is the zero value.
+// It returns an error if ca is the zero value or its hash is the zero hash.
 func (ca ContentAddress) MarshalText() ([]byte, error) {
 	s := ca.String()
-	if s == "" {
+	if s == "" || ca.hash.IsZero() {
 		return nil, fmt.Errorf("marshal nix content address: invalid content address")
 	}
 	return []byte(s), nil
