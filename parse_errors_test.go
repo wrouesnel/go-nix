@@ -231,3 +231,19 @@ func TestNARInfoRootStoreDirectory(t *testing.T) {
 		t.Errorf("deriver = %q", got)
 	}
 }
+
+func TestNARInfoMissingSpaceAfterColon(t *testing.T) {
+	for _, tc := range []struct {
+		text, want string
+	}{
+		{strings.Replace(testNARInfoText, "References: 3n58xw4373jp0ljirf06d8077j15pc4j-glibc-2.37-8", "References:", 1),
+			`line 8: expected ': ' after "References"`},
+		{strings.Replace(testNARInfoText, "URL: ", "URL:", 1), `line 2: expected ': ' after "URL"`},
+		{"StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\nX\nY:\n", `line 3: expected ': ' after "X\nY"`},
+	} {
+		err := new(NARInfo).UnmarshalText([]byte(tc.text))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("UnmarshalText(%q) = %v; want error containing %q", tc.text, err, tc.want)
+		}
+	}
+}

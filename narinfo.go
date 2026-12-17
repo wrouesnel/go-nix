@@ -350,6 +350,11 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		if i+len(": ") > len(src) {
 			return fmt.Errorf("line %d: %w", lineno, io.ErrUnexpectedEOF)
 		}
+		if src[i+1] != ' ' {
+			// Nix skips the byte after the colon without checking it, so
+			// "References:\n" would swallow the next line into the value.
+			return fmt.Errorf("line %d: expected ': ' after %q", lineno+bytes.Count(src[:i], newline), src[:i])
+		}
 		// Converting key to a string only to index or switch on it,
 		// or in an error, keeps it from allocating for every line.
 		key := src[:i]
