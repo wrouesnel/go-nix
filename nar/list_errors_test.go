@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestListingUnmarshalJSONErrors(t *testing.T) {
@@ -41,11 +44,18 @@ func TestListingUnmarshalJSONErrors(t *testing.T) {
 		"DotDotEntry":         `{"version":1,"root":{"type":"directory","entries":{"..":{"type":"regular"}}}}`,
 		"BadNestedEntry":      `{"version":1,"root":{"type":"directory","entries":{"a":{"type":"directory","entries":{"b":{"type":"x"}}}}}}`,
 		"UnknownField":        `{"version":1,"root":{"type":"regular","mode":420}}`,
+		"NullRoot":            `{"version":1,"root":null}`,
+		"NullEntry":           `{"version":1,"root":{"type":"directory","entries":{"a":null}}}`,
+		"EmptyTarget":         `{"version":1,"root":{"type":"symlink","target":""}}`,
+		"TrailingBrace":       `{"version":1,"root":{"type":"directory"}}}`,
+		"TrailingValue":       `{"version":1,"root":{"type":"directory"}} {}`,
 	}
 	for name, data := range tests {
 		t.Run(name, func(t *testing.T) {
 			ls := wantListing()
-			if err := json.Unmarshal([]byte(data), ls); err == nil {
+			// Call UnmarshalJSON directly: json.Unmarshal would reject
+			// malformed JSON before calling it.
+			if err := ls.UnmarshalJSON([]byte(data)); err == nil {
 				t.Fatal("Unmarshal = <nil>; want error")
 			}
 			if ls.Root.Entries == nil {
@@ -140,6 +150,125 @@ func TestListingLookup(t *testing.T) {
 	for _, missing := range []string{"nope", "nope/deeper"} {
 		if got := ls.lookup(missing); got != nil {
 			t.Errorf("lookup(%q) = %+v; want nil", missing, got)
+		}
+	}
+}
+
+// bigContentsNAR returns a NAR with large files between small entries.
+func bigContentsNAR(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	nw := NewWriter(&buf)
+	write := func(hdr *Header, data []byte) {
+		if err := nw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	big := bytes.Repeat([]byte("0123456789abcdef"), 40000) // 640 KB
+	write(&Header{Mode: fs.ModeDir}, nil)
+	write(&Header{Path: "a", Mode: 0o444, Size: int64(len(big))}, big)
+	write(&Header{Path: "b", Mode: 0o444, Size: 3}, []byte("abc"))
+	write(&Header{Path: "c", Mode: 0o555, Size: int64(len(big) - 5)}, big[5:])
+	write(&Header{Path: "d", Mode: fs.ModeSymlink, LinkTarget: "a"}, nil)
+	write(&Header{Path: "e", Mode: 0o444, Size: 70000}, big[:70000])
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// countingFile counts the bytes read from a file.
+type countingFile struct {
+	*os.File
+	read int64
+}
+
+func (f *countingFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	f.read += int64(n)
+	return n, err
+}
+
+// noSeekFile is a file whose Seek always fails, like a pipe.
+type noSeekFile struct{ *os.File }
+
+func (noSeekFile) Seek(int64, int) (int64, error) { return 0, errors.New("illegal seek") }
+
+func TestListSkipping(t *testing.T) {
+	data := bigContentsNAR(t)
+	want, err := List(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "big.nar")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *os.File {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	check := func(name string, r io.Reader) {
+		t.Helper()
+		got, err := List(r)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("%s: listing differs (-want +got):\n%s", name, diff)
+		}
+	}
+
+	cf := &countingFile{File: open()}
+	check("Seekable", cf)
+	if cf.read > int64(len(data))/4 {
+		t.Errorf("listing a seekable file read %d of %d bytes; want it to seek past contents", cf.read, len(data))
+	}
+	check("SeekFails", noSeekFile{open()})
+	check("NotSeeker", struct{ io.Reader }{open()})
+
+	pr, pw := io.Pipe()
+	go func() { pw.CloseWithError(writeAll(pw, data)) }()
+	check("Pipe", pr)
+
+	// A file cut short inside skipped contents is an error, however it is read.
+	short := filepath.Join(t.TempDir(), "short.nar")
+	if err := os.WriteFile(short, data[:300000], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, wrap := range map[string]func(*os.File) io.Reader{
+		"Seekable":  func(f *os.File) io.Reader { return f },
+		"SeekFails": func(f *os.File) io.Reader { return noSeekFile{f} },
+	} {
+		f, err := os.Open(short)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := List(wrap(f)); err == nil {
+			t.Errorf("List(truncated, %s) = <nil>; want error", name)
+		}
+		f.Close()
+	}
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	_, err := w.Write(data)
+	return err
+}
+
+func TestAppendJSONString(t *testing.T) {
+	for _, s := range []string{"", "plain-name_1.2+x", "q\"uote", "back\\slash", "new\nline", "\x00\x1f",
+		"<tag>&amp;", "ünïcode", "\u2028\u2029", "\xff\xfe invalid", "tab\t", "\x7f"} {
+		want, _ := json.Marshal(s)
+		if got := appendJSONString([]byte("prefix"), s); string(got) != "prefix"+string(want) {
+			t.Errorf("appendJSONString(%q) = %s; want prefix%s", s, got, want)
 		}
 	}
 }

@@ -192,3 +192,24 @@ func TestValidateFilename(t *testing.T) {
 		}
 	}
 }
+
+func TestFSDirEntry(t *testing.T) {
+	fsys := testFS(t, map[string]string{"dir/f": "", "link": "->dir"})
+	entries, err := fsys.ReadDir(".")
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("ReadDir(.) = %v, %v", entries, err)
+	}
+	dir, link := entries[0], entries[1]
+	if dir.Name() != "dir" || !dir.IsDir() || dir.Type() != fs.ModeDir {
+		t.Errorf("dir entry = %v", dir)
+	}
+	if link.Name() != "link" || link.IsDir() || link.Type() != fs.ModeSymlink {
+		t.Errorf("link entry = %v", link)
+	}
+	if info, err := link.Info(); err != nil || info.Mode().Type() != fs.ModeSymlink || info.Name() != "link" {
+		t.Errorf("link.Info() = %v, %v", info, err)
+	}
+	if got, want := fmt.Sprint(dir), fs.FormatDirEntry(dir); got != want || !strings.Contains(got, "dir") {
+		t.Errorf("String() = %q; want %q", got, want)
+	}
+}

@@ -1,10 +1,13 @@
 package nar
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	slashpath "path"
 	"sort"
 	"strconv"
@@ -24,8 +27,10 @@ type Listing struct {
 }
 
 // List indexes a NAR file.
+// It reads r to the end, buffering its reads,
+// and if r is an [io.Seeker], it seeks past file contents instead of reading them.
 func List(r io.Reader) (*Listing, error) {
-	nr := NewReader(r)
+	nr := NewReader(newListReader(r))
 	ls := new(Listing)
 	for {
 		hdr, err := nr.Next()
@@ -91,34 +96,44 @@ func (ls *Listing) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes a listing from JSON.
 // On error, ls is unchanged.
 func (ls *Listing) UnmarshalJSON(data []byte) error {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
+	var doc struct {
+		Version *int             `json:"version"`
+		Root    *listingNodeJSON `json:"root"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
 		return fmt.Errorf("unmarshal nar listing: %w", err)
 	}
-
-	var version int
-	if err := json.Unmarshal(object["version"], &version); err != nil {
-		return fmt.Errorf("unmarshal nar listing: version: %v", err)
+	if len(bytes.TrimSpace(data[dec.InputOffset():])) > 0 {
+		return fmt.Errorf("unmarshal nar listing: data after listing")
 	}
-	if version != 1 {
-		return fmt.Errorf("unmarshal nar listing: unsupported version %d", version)
+	if doc.Version == nil {
+		return fmt.Errorf("unmarshal nar listing: version missing")
 	}
-
-	for key := range object {
-		if key != "version" && key != "root" {
-			return fmt.Errorf("unmarshal nar listing: unknown key %q", key)
-		}
+	if *doc.Version != 1 {
+		return fmt.Errorf("unmarshal nar listing: unsupported version %d", *doc.Version)
 	}
-
-	if len(object["root"]) == 0 {
+	if doc.Root == nil {
 		return fmt.Errorf("unmarshal nar listing: missing root")
 	}
 	var root ListingNode
-	if err := root.unmarshal("", object["root"]); err != nil {
+	if err := root.fromJSON("", doc.Root); err != nil {
 		return fmt.Errorf("unmarshal nar listing: %v", err)
 	}
 	ls.Root = root
 	return nil
+}
+
+// listingNodeJSON is a node of the listing JSON.
+// Pointers tell fields that are absent from zero values.
+type listingNodeJSON struct {
+	Type       string                      `json:"type"`
+	Size       *int64                      `json:"size"`
+	Executable *bool                       `json:"executable"`
+	NAROffset  *int64                      `json:"narOffset"`
+	Target     *string                     `json:"target"`
+	Entries    map[string]*listingNodeJSON `json:"entries"`
 }
 
 // ListingNode is an entry in a [Listing].
@@ -154,8 +169,7 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			nameJSON, _ := json.Marshal(name) // Marshaling a string cannot fail.
-			dst = append(dst, nameJSON...)
+			dst = appendJSONString(dst, name)
 			dst = append(dst, ':')
 			child := node.Entries[name]
 			if child == nil {
@@ -174,8 +188,7 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 		if node.LinkTarget == "" {
 			return dst, fmt.Errorf("marshal nar listing: symlink target empty")
 		}
-		targetJSON, _ := json.Marshal(node.LinkTarget) // Marshaling a string cannot fail.
-		dst = append(dst, targetJSON...)
+		dst = appendJSONString(dst, node.LinkTarget)
 	default:
 		return dst, fmt.Errorf("marshal nar listing: unknown type %v", node.Mode)
 	}
@@ -183,112 +196,143 @@ func (node *ListingNode) marshal(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// unmarshal decodes a node at path, which the caller has built from
-// validated names.
-func (node *ListingNode) unmarshal(path string, data []byte) error {
+// fromJSON fills in node, at path, from its JSON.
+// path is built from validated names.
+func (node *ListingNode) fromJSON(path string, j *listingNodeJSON) error {
+	if j == nil {
+		return fmt.Errorf("%s: null node", formatLastPath(path))
+	}
 	node.Path = path
-
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
-		return err
-	}
-
-	typData, ok := object["type"]
-	if !ok {
-		return fmt.Errorf("missing type")
-	}
-	var typ string
-	if err := json.Unmarshal(typData, &typ); err != nil {
-		return fmt.Errorf("type: %v", err)
-	}
-	switch typ {
+	switch j.Type {
 	case TypeRegular:
 		node.Mode = modeRegular
+		if j.Executable != nil && *j.Executable {
+			node.Mode = modeExecutable
+		}
+		if j.Size != nil {
+			if *j.Size < 0 {
+				return fmt.Errorf("negative size")
+			}
+			node.Size = *j.Size
+		}
+		if j.NAROffset != nil {
+			if *j.NAROffset < 0 {
+				return fmt.Errorf("negative content offset")
+			}
+			node.ContentOffset = *j.NAROffset
+		}
 	case TypeDirectory:
 		node.Mode = modeDirectory
 	case TypeSymlink:
 		node.Mode = modeSymlink
+		if j.Target == nil || *j.Target == "" {
+			return fmt.Errorf("symlink target not set")
+		}
+		node.LinkTarget = *j.Target
+	case "":
+		return fmt.Errorf("missing type")
 	default:
-		return fmt.Errorf("type: unknown type %q", typ)
+		return fmt.Errorf("type: unknown type %q", j.Type)
 	}
-
-	for k, v := range object {
-		switch k {
-		case "type":
-			// Already parsed.
-		case "size":
-			if node.Mode.Type() != 0 {
-				return fmt.Errorf("size set on %s", typ)
-			}
-			if err := json.Unmarshal(v, &node.Size); err != nil {
-				return fmt.Errorf("size: %v", err)
-			}
-			if node.Size < 0 {
-				return fmt.Errorf("negative size")
-			}
-		case "target":
-			if node.Mode.Type() != fs.ModeSymlink {
-				return fmt.Errorf("target set on %s", typ)
-			}
-			if err := json.Unmarshal(v, &node.LinkTarget); err != nil {
-				return fmt.Errorf("target: %v", err)
-			}
-		case "executable":
-			if node.Mode.Type() != 0 {
-				return fmt.Errorf("executable set on %s", typ)
-			}
-			var exec bool
-			if err := json.Unmarshal(v, &exec); err != nil {
-				return fmt.Errorf("executable: %v", err)
-			}
-			if exec {
-				node.Mode = modeExecutable
-			} else {
-				node.Mode = modeRegular
-			}
-		case "narOffset":
-			if node.Mode.Type() != 0 {
-				return fmt.Errorf("narOffset set on %s", typ)
-			}
-			if err := json.Unmarshal(v, &node.ContentOffset); err != nil {
-				return fmt.Errorf("narOffset: %v", err)
-			}
-			if node.ContentOffset < 0 {
-				return fmt.Errorf("negative content offset")
-			}
-		case "entries":
-			if node.Mode.Type() != fs.ModeDir {
-				return fmt.Errorf("entries set on %s", typ)
-			}
-			var rawEntries map[string]json.RawMessage
-			if err := json.Unmarshal(v, &rawEntries); err != nil {
-				return fmt.Errorf("entries: %v", err)
-			}
-			node.Entries = make(map[string]*ListingNode, len(rawEntries))
-			for entryName, rawNode := range rawEntries {
-				if err := ValidateFilename(entryName); err != nil {
-					return fmt.Errorf("entries: %v", err)
-				}
-				newNode := new(ListingNode)
-				var newPath string
-				if path == "" {
-					newPath = entryName
-				} else {
-					newPath = path + "/" + entryName
-				}
-				if err := newNode.unmarshal(newPath, rawNode); err != nil {
-					// TODO(someday): Include path.
-					return err
-				}
-				node.Entries[entryName] = newNode
-			}
-		default:
-			return fmt.Errorf("unknown field %q", k)
+	if node.Mode.Type() != 0 {
+		switch {
+		case j.Size != nil:
+			return fmt.Errorf("size set on %s", j.Type)
+		case j.Executable != nil:
+			return fmt.Errorf("executable set on %s", j.Type)
+		case j.NAROffset != nil:
+			return fmt.Errorf("narOffset set on %s", j.Type)
 		}
 	}
-
-	if node.Mode.Type() == fs.ModeSymlink && node.LinkTarget == "" {
-		return fmt.Errorf("symlink target not set")
+	if j.Target != nil && node.Mode.Type() != fs.ModeSymlink {
+		return fmt.Errorf("target set on %s", j.Type)
+	}
+	if j.Entries != nil {
+		if node.Mode.Type() != fs.ModeDir {
+			return fmt.Errorf("entries set on %s", j.Type)
+		}
+		node.Entries = make(map[string]*ListingNode, len(j.Entries))
+		for name, child := range j.Entries {
+			if err := ValidateFilename(name); err != nil {
+				return fmt.Errorf("entries: %v", err)
+			}
+			childPath := name
+			if path != "" {
+				childPath = path + "/" + name
+			}
+			newNode := new(ListingNode)
+			if err := newNode.fromJSON(childPath, child); err != nil {
+				return err
+			}
+			node.Entries[name] = newNode
+		}
 	}
 	return nil
+}
+
+// appendJSONString appends s as a JSON string, exactly as [json.Marshal] encodes it.
+func appendJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			// Needs escaping, or is not ASCII: let encoding/json handle it.
+			js, _ := json.Marshal(s) // Marshaling a string cannot fail.
+			return append(dst, js...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	return append(dst, '"')
+}
+
+// listReader buffers reads for List and skips by seeking where it can.
+type listReader struct {
+	br *bufio.Reader
+	r  io.Reader
+	// seeker is r as an io.Seeker, or nil if it cannot seek.
+	seeker io.Seeker
+}
+
+// minSeekSkip is the smallest skip, beyond the buffered data,
+// done by seeking instead of reading.
+const minSeekSkip = 64 << 10
+
+func newListReader(r io.Reader) io.Reader {
+	switch r.(type) {
+	case *bytes.Reader, *strings.Reader:
+		// Reading from memory needs no buffer.
+		return r
+	}
+	lr := &listReader{br: bufio.NewReaderSize(r, 32<<10), r: r}
+	lr.seeker, _ = r.(io.Seeker)
+	return lr
+}
+
+func (lr *listReader) Read(p []byte) (int, error) {
+	return lr.br.Read(p)
+}
+
+func (lr *listReader) skip(n int64) (int64, error) {
+	buffered := int64(lr.br.Buffered())
+	if lr.seeker == nil || n-buffered < minSeekSkip {
+		var skipped int64
+		for skipped < n {
+			// Discard takes an int, which may be 32 bits.
+			nn, err := lr.br.Discard(int(min(n-skipped, math.MaxInt32)))
+			skipped += int64(nn)
+			if err != nil {
+				return skipped, err
+			}
+		}
+		return skipped, nil
+	}
+	lr.br.Discard(int(buffered)) // Discarding buffered data cannot fail.
+	if _, err := lr.seeker.Seek(n-buffered, io.SeekCurrent); err != nil {
+		// The reader cannot seek after all (a pipe, say). Read instead.
+		lr.seeker = nil
+		lr.br.Reset(lr.r)
+		nn, err := lr.skip(n - buffered)
+		return buffered + nn, err
+	}
+	lr.br.Reset(lr.r)
+	return n, nil
 }

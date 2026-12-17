@@ -1,10 +1,12 @@
 package nar
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 )
 
@@ -45,8 +47,15 @@ type Reader struct {
 	// remaining is the number of bytes remaining in file contents
 	// (only valid if state == readerStateFile).
 	remaining int64
-	// prefix is the current directory's path including a trailing slash.
-	prefix string
+	// dir is the current directory's path ("" for the root).
+	dir string
+	// nameBuf holds an entry name as it is read.
+	nameBuf [EntryNameMaxLen + 1]byte
+	// strBuf holds a symlink target as it is read.
+	strBuf []byte
+	// skip is used to discard file contents
+	// when the underlying reader cannot skip them itself.
+	skip io.LimitedReader
 	// nameStack contains the last encountered name for each open directory.
 	nameStack []string
 	// err is the error to return for future calls to Next or Read.
@@ -100,9 +109,9 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		return hdr, nil
 	case readerStateFile:
 		// Advance to end of file.
-		n, err := io.CopyN(io.Discard, nr.r, nr.remaining)
+		n, err := nr.discard(nr.remaining)
 		nr.off += n
-		if err == io.EOF {
+		if err == io.EOF || err == nil && n < nr.remaining {
 			err = io.ErrUnexpectedEOF
 		}
 		if err != nil {
@@ -115,7 +124,7 @@ func (nr *Reader) Next() (_ *Header, err error) {
 			return nil, nr.err
 		}
 		if !isZero(nr.buf[:nr.padding]) {
-			return nil, fmt.Errorf("nar: %s: non-zero padding after contents", nr.prefix)
+			return nil, fmt.Errorf("nar: %s: non-zero padding after contents", formatLastPath(nr.lastPath()))
 		}
 		if err := nr.expect(")"); err != nil {
 			return nil, fmt.Errorf("nar: %w", err)
@@ -146,7 +155,7 @@ func (nr *Reader) Next() (_ *Header, err error) {
 			switch string(nr.buf[:n]) {
 			case ")":
 				// Pop up a directory.
-				if nr.prefix == "" {
+				if len(nr.nameStack) == 1 {
 					nr.verifyEOF()
 					return nil, nr.err
 				}
@@ -157,12 +166,7 @@ func (nr *Reader) Next() (_ *Header, err error) {
 
 				nr.nameStack[len(nr.nameStack)-1] = "" // clear for GC
 				nr.nameStack = nr.nameStack[:len(nr.nameStack)-1]
-				prevSlash := strings.LastIndexByte(nr.prefix[:len(nr.prefix)-len("/")], '/')
-				if prevSlash < 0 {
-					nr.prefix = ""
-				} else {
-					nr.prefix = nr.prefix[:prevSlash+len("/")]
-				}
+				nr.dir = nr.dir[:max(strings.LastIndexByte(nr.dir, '/'), 0)]
 			case EntryToken:
 				break popLoop
 			default:
@@ -176,10 +180,18 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		if err := nr.expect(NameToken); err != nil {
 			return nil, fmt.Errorf("nar: directory: %w", err)
 		}
-		name, err := nr.readString(EntryNameMaxLen)
+		nameBytes, err := nr.readStringInto(nr.nameBuf[:], EntryNameMaxLen)
 		if err != nil {
 			return nil, fmt.Errorf("nar: directory: entry name: %w", err)
 		}
+		// Build the path in one allocation; the name is its last element.
+		var path string
+		if nr.dir == "" {
+			path = string(nameBytes)
+		} else {
+			path = nr.dir + "/" + string(nameBytes)
+		}
+		name := path[len(path)-len(nameBytes):]
 		if err := ValidateFilename(name); err != nil {
 			return nil, fmt.Errorf("nar: directory: entry name: %v", err)
 		}
@@ -190,7 +202,7 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		if err := nr.expect(NodeToken); err != nil {
 			return nil, fmt.Errorf("nar: directory: %w", err)
 		}
-		hdr := &Header{Path: nr.prefix + name}
+		hdr := &Header{Path: path}
 		if err := nr.node(hdr); err != nil {
 			return nil, fmt.Errorf("nar: %w", err)
 		}
@@ -283,9 +295,7 @@ func (nr *Reader) node(hdr *Header) error {
 		nr.remaining = int64(unsignedSize)
 		nr.padding = int8(StringPaddingLength(int(unsignedSize % StringAlign)))
 	case TypeDirectory:
-		if hdr.Path != "" {
-			nr.prefix = hdr.Path + "/"
-		}
+		nr.dir = hdr.Path
 		hdr.Mode = modeDirectory
 		nr.state = readerStateDirectoryStart
 		nr.nameStack = append(nr.nameStack, "")
@@ -294,8 +304,14 @@ func (nr *Reader) node(hdr *Header) error {
 			return fmt.Errorf("symlink: %w", err)
 		}
 		hdr.ContentOffset = nr.off + 8
-		var err error
-		hdr.LinkTarget, err = nr.readString(SymlinkTargetMaxLen)
+		if cap(nr.strBuf) == 0 {
+			nr.strBuf = make([]byte, 0, 256)
+		}
+		target, err := nr.readStringInto(nr.strBuf[:cap(nr.strBuf)], SymlinkTargetMaxLen)
+		if target != nil && cap(target) > cap(nr.strBuf) {
+			nr.strBuf = target[:0]
+		}
+		hdr.LinkTarget = string(target)
 		if err != nil {
 			return fmt.Errorf("symlink target: %w", err)
 		}
@@ -333,7 +349,16 @@ func (nr *Reader) verifyEOF() {
 }
 
 func (nr *Reader) read(p []byte) error {
-	n, err := io.ReadFull(nr.r, p)
+	// Most reads are whole tokens that one Read returns in full,
+	// so try that before io.ReadFull's loop.
+	n, err := nr.r.Read(p)
+	if n < len(p) && (err == nil || err == io.EOF && n > 0) {
+		var nn int
+		nn, err = io.ReadFull(nr.r, p[n:])
+		n += nn
+	} else if n == len(p) {
+		err = nil
+	}
 	nr.off += int64(n)
 	if err == io.EOF {
 		err = io.ErrUnexpectedEOF
@@ -384,22 +409,73 @@ func isZero(b []byte) bool {
 	return true
 }
 
-func (nr *Reader) readString(maxLength int) (string, error) {
+// readStringInto reads a string of at most maxLength bytes,
+// using buf if it is large enough for the string and its padding.
+// It returns the string's bytes, which are only valid until the next read.
+func (nr *Reader) readStringInto(buf []byte, maxLength int) ([]byte, error) {
 	n, err := nr.readInt()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if n > uint64(maxLength) {
-		return "", fmt.Errorf("got string of length %d (max %d in this context)", n, maxLength)
+		return nil, fmt.Errorf("got string of length %d (max %d in this context)", n, maxLength)
 	}
-	buf := make([]byte, PadStringSize(int(n)))
+	// The string is followed by up to StringAlign-1 bytes of padding.
+	// Read it in two parts so buf need only hold the string.
+	if int(n) > len(buf) {
+		buf = make([]byte, n)
+	}
+	buf = buf[:n]
 	if err := nr.read(buf); err != nil {
-		return "", err
+		return nil, err
 	}
-	if !isZero(buf[n:]) {
-		return "", errNonZeroPadding
+	padding := nr.buf[:StringPaddingLength(int(n))]
+	if err := nr.read(padding); err != nil {
+		return nil, err
 	}
-	return string(buf[:n]), nil
+	if !isZero(padding) {
+		return nil, errNonZeroPadding
+	}
+	return buf, nil
+}
+
+// lastPath returns the path of the entry most recently read.
+func (nr *Reader) lastPath() string {
+	if len(nr.nameStack) == 0 {
+		return ""
+	}
+	name := nr.nameStack[len(nr.nameStack)-1]
+	if nr.dir == "" {
+		return name
+	}
+	return nr.dir + "/" + name
+}
+
+// discard skips n bytes of the underlying reader, returning how many it skipped.
+// It uses the reader's own way of skipping if it has one,
+// so that skipping file contents need not read them.
+func (nr *Reader) discard(n int64) (int64, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	switch r := nr.r.(type) {
+	case skipper:
+		return r.skip(n)
+	case *bufio.Reader:
+		if n <= math.MaxInt {
+			nn, err := r.Discard(int(n))
+			return int64(nn), err
+		}
+	}
+	nr.skip = io.LimitedReader{R: nr.r, N: n}
+	nn, err := io.Copy(io.Discard, &nr.skip)
+	nr.skip.R = nil
+	return nn, err
+}
+
+// A skipper is a reader that can skip bytes without reading them.
+type skipper interface {
+	skip(n int64) (int64, error)
 }
 
 func (nr *Reader) expect(s string) error {

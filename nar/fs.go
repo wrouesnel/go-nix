@@ -6,7 +6,7 @@ import (
 	"io"
 	"io/fs"
 	slashpath "path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -32,10 +32,9 @@ func (fsys *FS) Open(name string) (fs.File, error) {
 	if inode.Mode.IsDir() {
 		return newFSDir(inode), nil
 	}
-	return &fsFile{
-		inode: inode,
-		r:     io.NewSectionReader(fsys.r, inode.ContentOffset, inode.Size),
-	}, nil
+	f := &fsFile{inode: inode}
+	f.r = *io.NewSectionReader(fsys.r, inode.ContentOffset, inode.Size)
+	return f, nil
 }
 
 // ReadDir reads the named directory
@@ -146,7 +145,7 @@ func (fsys *FS) ReadLink(name string) (string, error) {
 
 type fsFile struct {
 	inode *ListingNode
-	r     *io.SectionReader
+	r     io.SectionReader
 }
 
 func (f *fsFile) Stat() (fs.FileInfo, error) {
@@ -175,18 +174,32 @@ type fsDir struct {
 }
 
 func newFSDir(inode *ListingNode) *fsDir {
+	names := make([]string, 0, len(inode.Entries))
+	for name := range inode.Entries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
 	f := &fsDir{
 		inode:   inode,
-		entries: make([]fs.DirEntry, 0, len(inode.Entries)),
+		entries: make([]fs.DirEntry, len(names)),
 	}
-	for _, child := range inode.Entries {
-		f.entries = append(f.entries, fs.FileInfoToDirEntry(child.FileInfo()))
+	for i, name := range names {
+		f.entries[i] = nodeDirEntry{inode.Entries[name]}
 	}
-	sort.Slice(f.entries, func(i, j int) bool {
-		return f.entries[i].Name() < f.entries[j].Name()
-	})
 	return f
 }
+
+// nodeDirEntry is an [fs.DirEntry] for a listing node.
+// It holds only a pointer, so storing it in an interface does not allocate.
+type nodeDirEntry struct {
+	node *ListingNode
+}
+
+func (e nodeDirEntry) Name() string               { return e.node.FileInfo().Name() }
+func (e nodeDirEntry) IsDir() bool                { return e.node.Mode.IsDir() }
+func (e nodeDirEntry) Type() fs.FileMode          { return e.node.Mode.Type() }
+func (e nodeDirEntry) Info() (fs.FileInfo, error) { return e.node.FileInfo(), nil }
+func (e nodeDirEntry) String() string             { return fs.FormatDirEntry(e) }
 
 func (f *fsDir) Stat() (fs.FileInfo, error) {
 	return f.inode.FileInfo(), nil

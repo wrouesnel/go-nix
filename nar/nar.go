@@ -12,7 +12,6 @@ package nar
 import (
 	"fmt"
 	"io/fs"
-	slashpath "path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -83,7 +82,9 @@ func (fi headerFileInfo) Name() string {
 	if fi.h.Path == "" {
 		return ""
 	}
-	return slashpath.Base(fi.h.Path)
+	// A valid header path (see ValidatePath) has no trailing slash,
+	// so its name follows the last slash.
+	return fi.h.Path[strings.LastIndexByte(fi.h.Path, '/')+1:]
 }
 
 // Tokens
