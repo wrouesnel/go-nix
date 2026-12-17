@@ -32,10 +32,7 @@ func (d *Derivation) DrvPath(dir nix.StoreDirectory) (nix.StorePath, error) {
 	if name == "" {
 		return "", fmt.Errorf("derivation path: derivation has no name")
 	}
-	aterm, err := d.MarshalText()
-	if err != nil {
-		return "", fmt.Errorf("derivation path: %w", err)
-	}
+	aterm := d.aterm()
 
 	// The type lists the derivation's references: its input sources
 	// and input derivations, sorted.
@@ -78,10 +75,7 @@ func (d *Derivation) CalculateDrvReplacement(inputReplacements map[nix.StorePath
 	switch kind {
 	case FixedOutput:
 		o := d.Outputs["out"]
-		h, err := o.fixedHash()
-		if err != nil {
-			return "", err
-		}
+		h, _ := o.fixedHash() // Type has checked the hash.
 		return sha256Hex([]byte("fixed:out:" + o.HashAlgorithm + ":" + h.RawBase16() + ":" + string(o.Path))), nil
 	case InputAddressed:
 		if inputReplacements == nil {
@@ -119,10 +113,8 @@ func (d *Derivation) CalculateOutputPaths(dir nix.StoreDirectory, inputReplaceme
 	switch kind {
 	case FixedOutput:
 		o := d.Outputs["out"]
-		h, err := o.fixedHash()
-		if err != nil {
-			return nil, fmt.Errorf("output paths: %w", err)
-		}
+		// Type has checked the hash and its algorithm.
+		h, _ := o.fixedHash()
 		method, typ, _ := parseHashAlgorithm(o.HashAlgorithm)
 		var p nix.StorePath
 		switch {

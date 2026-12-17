@@ -199,10 +199,8 @@ func (p *atermParser) list(elem func(i int) error) error {
 		return err
 	}
 	for i := 0; ; i++ {
-		if p.pos < len(p.data) && p.data[p.pos] == ']' {
-			if i > 0 {
-				return errors.New("unexpected ']' after ','")
-			}
+		// An empty list. After a ',', the ',' case below rejects a ']'.
+		if i == 0 && p.pos < len(p.data) && p.data[p.pos] == ']' {
 			p.pos++
 			return nil
 		}
@@ -307,18 +305,21 @@ func (p *atermParser) escapedString(start int) (string, error) {
 	return "", errors.New("unterminated string")
 }
 
-// MarshalText returns the derivation in ATerm format.
+// MarshalText returns the derivation in ATerm format. It never fails.
 func (d *Derivation) MarshalText() ([]byte, error) {
-	return d.appendATerm(nil, false, nil)
+	return d.aterm(), nil
+}
+
+// aterm returns the derivation in ATerm format.
+func (d *Derivation) aterm() []byte {
+	// appendATerm fails only for a missing input replacement.
+	b, _ := d.appendATerm(nil, false, nil)
+	return b
 }
 
 // WriteDerivation writes the derivation in ATerm format to w.
 func (d *Derivation) WriteDerivation(w io.Writer) error {
-	b, err := d.MarshalText()
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(b)
+	_, err := w.Write(d.aterm())
 	return err
 }
 
