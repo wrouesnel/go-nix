@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/wrouesnel/go-nix/nar"
@@ -20,42 +20,40 @@ func newNARCatCommand() *cobra.Command {
 		SilenceUsage:          true,
 	}
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		fileArg := "/"
-		if len(args) > 1 {
-			fileArg = args[1]
-		}
-		return runNARCat(cmd.Context(), args[0], fileArg)
+		return runNARCat(cmd.OutOrStdout(), args[0], args[1])
 	}
 	return c
 }
 
-func runNARCat(ctx context.Context, archivePath string, file string) error {
-	f, err := os.Open(archivePath)
+// archivePath converts a path given on the command line, such as "/bin/sh",
+// "bin/sh" or "/", to a NAR path.
+func archivePath(arg string) string {
+	return strings.Trim(arg, "/")
+}
+
+func runNARCat(out io.Writer, archive string, file string) error {
+	f, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
+	want := archivePath(file)
 	nr := nar.NewReader(f)
 	for {
 		hdr, err := nr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("%s: not found in %s", file, archive)
+		}
 		if err != nil {
-			// io.EOF means we didn't find the requested path
-			if err == io.EOF {
-				return fmt.Errorf("requested path not found")
-			}
-			// relay other errors
 			return err
 		}
-
-		if "/"+hdr.Path == file {
+		if hdr.Path == want {
 			if !hdr.Mode.IsRegular() {
-				return fmt.Errorf("unable to cat non-regular file")
+				return fmt.Errorf("%s: not a regular file", file)
 			}
-			break
+			_, err = io.Copy(out, nr)
+			return err
 		}
 	}
-
-	_, err = io.Copy(os.Stdout, nr)
-	return err
 }

@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/wrouesnel/go-nix"
@@ -14,7 +12,7 @@ import (
 func newKeyCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "key",
-		Short: "Compute and convert cryptographic hashes",
+		Short: "Generate and convert signing keys",
 	}
 	c.AddCommand(
 		newKeyConvertSecretToPublicCommand(),
@@ -37,17 +35,17 @@ func newKeyGenerateSecretCommand() *cobra.Command {
 		if *name == "" {
 			return fmt.Errorf("--key-name missing")
 		}
-		return runKeyGenerateSecret(cmd.Context(), *name)
+		return runKeyGenerateSecret(cmd.OutOrStdout(), *name)
 	}
 	return c
 }
 
-func runKeyGenerateSecret(ctx context.Context, name string) error {
+func runKeyGenerateSecret(out io.Writer, name string) error {
 	_, key, err := nix.GenerateKey(name, nil)
 	if err != nil {
 		return err
 	}
-	fmt.Println(key)
+	fmt.Fprintln(out, key)
 	return nil
 }
 
@@ -60,13 +58,13 @@ func newKeyConvertSecretToPublicCommand() *cobra.Command {
 		SilenceUsage:  true,
 	}
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		return runKeyConvertSecretToPublic(cmd.Context())
+		return runKeyConvertSecretToPublic(cmd.OutOrStdout(), cmd.InOrStdin())
 	}
 	return c
 }
 
-func runKeyConvertSecretToPublic(ctx context.Context) error {
-	input, err := io.ReadAll(os.Stdin)
+func runKeyConvertSecretToPublic(out io.Writer, in io.Reader) error {
+	input, err := io.ReadAll(in)
 	if err != nil {
 		return err
 	}
@@ -75,6 +73,6 @@ func runKeyConvertSecretToPublic(ctx context.Context) error {
 	if err := key.UnmarshalText(input); err != nil {
 		return err
 	}
-	fmt.Println(key.PublicKey())
+	fmt.Fprintln(out, key.PublicKey())
 	return nil
 }

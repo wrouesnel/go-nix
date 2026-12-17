@@ -1,7 +1,7 @@
 package main
 
 import (
-	"context"
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -26,13 +26,12 @@ func newNARListCommand() *cobra.Command {
 		if len(args) > 1 {
 			fileArg = args[1]
 		}
-		return runNARList(cmd.Context(), args[0], fileArg, *recursive)
+		return runNARList(cmd.OutOrStdout(), args[0], fileArg, *recursive)
 	}
 	return c
 }
 
 // headerLineString returns a one-line string describing a header.
-// hdr.Validate() is assumed to be true.
 func headerLineString(hdr *nar.Header) string {
 	var sb strings.Builder
 
@@ -40,56 +39,70 @@ func headerLineString(hdr *nar.Header) string {
 	sb.WriteString(" /")
 	sb.WriteString(hdr.Path)
 
-	// if regular file, show size in parantheses. We don't bother about aligning it nicely,
-	// as that'd require reading in all headers first before printing them out.
-	if hdr.Size > 0 {
-		sb.WriteString(fmt.Sprintf(" (%v bytes)", hdr.Size))
+	// Show the size of regular files. Aligning it would mean
+	// reading all the headers before printing any.
+	if hdr.Mode.IsRegular() && hdr.Size > 0 {
+		fmt.Fprintf(&sb, " (%d bytes)", hdr.Size)
 	}
-
-	// if LinkTarget, show it
 	if hdr.LinkTarget != "" {
 		sb.WriteString(" -> ")
 		sb.WriteString(hdr.LinkTarget)
 	}
-
 	sb.WriteString("\n")
-
 	return sb.String()
 }
 
-func runNARList(ctx context.Context, archivePath string, file string, recursive bool) error {
-	f, err := os.Open(archivePath)
+// runNARList prints the object at file in the archive and,
+// if it is a directory, its entries (or with recursive, all its descendants).
+func runNARList(out io.Writer, archive string, file string, recursive bool) error {
+	f, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 
+	w := bufio.NewWriter(out)
+	target := archivePath(file)
+	found := false
 	nr := nar.NewReader(f)
 	for {
 		hdr, err := nr.Next()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			// io.EOF means we're done
-			if err == io.EOF {
-				return nil
-			}
-			// relay other errors
 			return err
 		}
 
-		// if the yielded path starts with the path specified
-		if strings.HasPrefix("/"+hdr.Path, file) {
-			remainder := hdr.Path[len(file)-1:]
-			// If recursive was requested, return all these elements.
-			// Else, look at the remainder - There may be no other slashes.
-			if recursive || !strings.Contains(remainder, "/") {
-				// fmt.Printf("%v type %v\n", hdr.Type, hdr.Path)
-				print(headerLineString(hdr))
+		var rel string
+		switch {
+		case hdr.Path == target:
+			found = true
+		case target == "":
+			rel = hdr.Path
+		case strings.HasPrefix(hdr.Path, target+"/"):
+			rel = hdr.Path[len(target)+1:]
+		default:
+			if found {
+				// A NAR lists a directory's descendants together,
+				// so the target's subtree is over.
+				return finishList(w, found, file)
 			}
-		} else {
-			// We can exit early as soon as we receive a header whose path doesn't have the prefix we're searching for,
-			// and the path is lexicographically bigger than our search prefix
-			if "/"+hdr.Path > file {
-				return nil
-			}
+			continue
+		}
+		if recursive || !strings.Contains(rel, "/") {
+			w.WriteString(headerLineString(hdr))
 		}
 	}
+	return finishList(w, found, file)
+}
+
+func finishList(w *bufio.Writer, found bool, file string) error {
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%s: not found", file)
+	}
+	return nil
 }

@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/wrouesnel/go-nix"
@@ -39,12 +39,12 @@ func newHashFileCommand() *cobra.Command {
 	hashType := nix.SHA256
 	c.Flags().Var((*hashTypeFlag)(&hashType), "type", "hash `algorithm`")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		return runHashFile(cmd.Context(), hashType, args)
+		return runHashFile(cmd.OutOrStdout(), hashType, args)
 	}
 	return c
 }
 
-func runHashFile(ctx context.Context, typ nix.HashType, files []string) error {
+func runHashFile(out io.Writer, typ nix.HashType, files []string) error {
 	for _, fname := range files {
 		f, err := os.Open(fname)
 		if err != nil {
@@ -56,8 +56,7 @@ func runHashFile(ctx context.Context, typ nix.HashType, files []string) error {
 		if err != nil {
 			return err
 		}
-		digest := h.SumHash()
-		fmt.Println(digest)
+		fmt.Fprintln(out, h.SumHash())
 	}
 	return nil
 }
@@ -74,19 +73,18 @@ func newHashPathCommand() *cobra.Command {
 	hashType := nix.SHA256
 	c.Flags().Var((*hashTypeFlag)(&hashType), "type", "hash `algorithm`")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		return runHashFile(cmd.Context(), hashType, args)
+		return runHashPath(cmd.OutOrStdout(), hashType, args)
 	}
 	return c
 }
 
-func runHashPath(ctx context.Context, typ nix.HashType, files []string) error {
+func runHashPath(out io.Writer, typ nix.HashType, files []string) error {
 	for _, fname := range files {
 		h := nix.NewHasher(typ)
 		if err := nar.DumpPath(h, fname); err != nil {
 			return err
 		}
-		digest := h.SumHash()
-		fmt.Println(digest)
+		fmt.Fprintln(out, h.SumHash())
 	}
 	return nil
 }
@@ -101,20 +99,24 @@ func newHashToBaseCommand(use string, repr string, format func(nix.Hash) string)
 		SilenceUsage:          true,
 	}
 	hashType := nix.SHA256
-	c.Flags().Var((*hashTypeFlag)(&hashType), "type", "hash `algorithm`")
+	c.Flags().Var((*hashTypeFlag)(&hashType), "type", "hash `algorithm` of hashes without a type prefix")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		return runHashToBase(cmd.Context(), hashType, args, format)
+		return runHashToBase(cmd.OutOrStdout(), hashType, args, format)
 	}
 	return c
 }
 
-func runHashToBase(ctx context.Context, typ nix.HashType, hashStrings []string, format func(nix.Hash) string) error {
+func runHashToBase(out io.Writer, typ nix.HashType, hashStrings []string, format func(nix.Hash) string) error {
 	for _, s := range hashStrings {
 		h, err := nix.ParseHash(s)
+		if err != nil && !strings.ContainsAny(s, ":-") {
+			// Like Nix, take a hash without a type prefix to be of the --type algorithm.
+			h, err = nix.ParseHash(typ.String() + ":" + s)
+		}
 		if err != nil {
 			return err
 		}
-		fmt.Println(format(h))
+		fmt.Fprintln(out, format(h))
 	}
 	return nil
 }

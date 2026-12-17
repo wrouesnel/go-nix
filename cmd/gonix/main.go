@@ -11,6 +11,16 @@ import (
 )
 
 func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), sigterm.Signals()...)
+	err := newRootCommand().ExecuteContext(ctx)
+	cancel()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gonix:", err)
+		os.Exit(1)
+	}
+}
+
+func newRootCommand() *cobra.Command {
 	rootCommand := &cobra.Command{
 		Use:           "gonix",
 		Short:         "Go Nix test CLI",
@@ -33,12 +43,5 @@ func main() {
 		newHashCommand(),
 		newKeyCommand(),
 	)
-
-	ctx, cancel := signal.NotifyContext(context.Background(), sigterm.Signals()...)
-	err := rootCommand.ExecuteContext(ctx)
-	cancel()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gonix:", err)
-		os.Exit(1)
-	}
+	return rootCommand
 }
