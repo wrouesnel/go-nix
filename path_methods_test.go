@@ -2,6 +2,8 @@ package nix
 
 import (
 	"encoding/json"
+	slashpath "path"
+	"strings"
 	"testing"
 )
 
@@ -104,5 +106,73 @@ func TestStorePathText(t *testing.T) {
 	var out map[StorePath][]StorePath
 	if err := json.Unmarshal(data, &out); err != nil || len(out[p]) != 1 || out[p][0] != p {
 		t.Errorf("JSON round trip = %v, %v (from %s)", out, err, data)
+	}
+}
+
+func TestIsCleanAbs(t *testing.T) {
+	for _, p := range []string{
+		"", "/", "//", "/a", "/a/", "a", "a/b", "/a/b", "/a//b", "/.", "/..", "/a/.", "/a/..",
+		"/a/./b", "/a/../b", "/.a", "/..a", "/a.", "/a..", "/a/.b/c", "/a/..b/c", "/...", "/a/...",
+		"/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+	} {
+		if got, want := isCleanAbs(p), slashpath.IsAbs(p) && slashpath.Clean(p) == p; got != want {
+			t.Errorf("isCleanAbs(%q) = %t; want %t", p, got, want)
+		}
+	}
+}
+
+func FuzzIsCleanAbs(f *testing.F) {
+	for _, p := range []string{"/", "/a/b", "/a/../b", "//", "/./", "/nix/store/x-y"} {
+		f.Add(p)
+	}
+	f.Fuzz(func(t *testing.T, p string) {
+		if got, want := isCleanAbs(p), slashpath.IsAbs(p) && slashpath.Clean(p) == p; got != want {
+			t.Errorf("isCleanAbs(%q) = %t; want %t", p, got, want)
+		}
+		if sp, err := ParseStorePath(p); err == nil {
+			if got, want := string(sp.Dir()), slashpath.Dir(string(sp)); got != want {
+				t.Errorf("ParseStorePath(%q).Dir() = %q; want %q", p, got, want)
+			}
+			if string(sp) != slashpath.Clean(p) {
+				t.Errorf("ParseStorePath(%q) = %q; want %q", p, sp, slashpath.Clean(p))
+			}
+		}
+	})
+}
+
+func TestStorePathInDir(t *testing.T) {
+	paths := []StorePath{
+		"/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"/nix/store2/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"/nix/store/sub/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"/nix/stor/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"",
+	}
+	dirs := []StoreDirectory{"/nix/store", "/", "/nix/store2", "/nix", "/nix/stor", "/nix/store/sub"}
+	for _, p := range paths {
+		for _, dir := range dirs {
+			if got, want := p.inDir(dir), p != "" && p.Dir() == dir; got != want {
+				t.Errorf("StorePath(%q).inDir(%q) = %t; want %t", p, dir, got, want)
+			}
+		}
+	}
+}
+
+func TestStorePathPartsMatchPathPackage(t *testing.T) {
+	for _, p := range []StorePath{
+		"/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1",
+		"/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello.drv",
+		"/a/b/c/s66mzxpvicwk07gjbjfw9izjfa797vsw-x",
+	} {
+		if got, want := p.Base(), slashpath.Base(string(p)); got != want {
+			t.Errorf("%q.Base() = %q; want %q", p, got, want)
+		}
+		if got, want := string(p.Dir()), slashpath.Dir(string(p)); got != want {
+			t.Errorf("%q.Dir() = %q; want %q", p, got, want)
+		}
+		if got, want := p.IsDerivation(), strings.HasSuffix(slashpath.Base(string(p)), ".drv"); got != want {
+			t.Errorf("%q.IsDerivation() = %t; want %t", p, got, want)
+		}
 	}
 }

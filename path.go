@@ -41,7 +41,12 @@ func StoreDirectoryFromEnvironment() (StoreDirectory, error) {
 
 // Object returns the store path for the given store object name.
 func (dir StoreDirectory) Object(name string) (StorePath, error) {
-	joined := dir.Join(name)
+	var joined string
+	if isCleanAbs(string(dir)) && dir != "/" {
+		joined = string(dir) + "/" + name
+	} else {
+		joined = dir.Join(name)
+	}
 	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
 		return "", fmt.Errorf("parse nix store path %s: invalid object name %q", joined, name)
 	}
@@ -105,24 +110,29 @@ func ParseStorePath(path string) (StorePath, error) {
 	if !slashpath.IsAbs(path) {
 		return "", fmt.Errorf("parse nix store path %s: not absolute", path)
 	}
-	cleaned := slashpath.Clean(path)
-	_, base := slashpath.Split(cleaned)
+	cleaned := path
+	if !isCleanAbs(path) {
+		cleaned = slashpath.Clean(path)
+	}
+	base := cleaned[strings.LastIndexByte(cleaned, '/')+1:]
 	if len(base) < objectNameDigestLength+len("-")+1 {
 		return "", fmt.Errorf("parse nix store path %s: %q is too short", path, base)
 	}
 	if len(base) > maxObjectNameLength {
 		return "", fmt.Errorf("parse nix store path %s: %q is too long", path, base)
 	}
-	for i := 0; i < len(base); i++ {
-		if !isNameChar(base[i]) {
-			return "", fmt.Errorf("parse nix store path %s: %q contains illegal character %q", path, base, base[i])
-		}
-	}
+	// The digest's alphabet is a subset of the name characters,
+	// so checking the digest and then the name checks every character.
 	if err := nixbase32.ValidateString(base[:objectNameDigestLength]); err != nil {
 		return "", fmt.Errorf("parse nix store path %s: %v", path, err)
 	}
 	if base[objectNameDigestLength] != '-' {
 		return "", fmt.Errorf("parse nix store path %s: digest not separated by dash", path)
+	}
+	for i := objectNameDigestLength + 1; i < len(base); i++ {
+		if !isNameChar(base[i]) {
+			return "", fmt.Errorf("parse nix store path %s: %q contains illegal character %q", path, base, base[i])
+		}
 	}
 	return StorePath(cleaned), nil
 }
@@ -132,7 +142,12 @@ func (path StorePath) Dir() StoreDirectory {
 	if path == "" {
 		return ""
 	}
-	return StoreDirectory(slashpath.Dir(string(path)))
+	// A StorePath is clean, so its directory is everything before the last slash.
+	i := strings.LastIndexByte(string(path), '/')
+	if i <= 0 {
+		return "/"
+	}
+	return StoreDirectory(path[:i])
 }
 
 // Base returns the last element of the path.
@@ -140,12 +155,13 @@ func (path StorePath) Base() string {
 	if path == "" {
 		return ""
 	}
-	return slashpath.Base(string(path))
+	// A StorePath is clean, so its name is everything after the last slash.
+	return string(path[strings.LastIndexByte(string(path), '/')+1:])
 }
 
 // IsDerivation reports whether the name ends in ".drv".
 func (path StorePath) IsDerivation() bool {
-	return strings.HasSuffix(path.Base(), ".drv")
+	return strings.HasSuffix(string(path), ".drv")
 }
 
 // Digest returns the digest part of the name.
@@ -186,6 +202,34 @@ func (path *StorePath) UnmarshalText(data []byte) error {
 	return nil
 }
 
+// isCleanAbs reports whether path is an absolute path
+// that [path.Clean] would return unchanged.
+func isCleanAbs(path string) bool {
+	if len(path) == 0 || path[0] != '/' {
+		return false
+	}
+	if len(path) == 1 {
+		return true
+	}
+	// Check each element after a slash: it must not be empty, "." or "..".
+	for i := 0; i < len(path); {
+		rest := path[i+1:]
+		if rest == "" || rest[0] == '/' {
+			return false
+		}
+		if rest[0] == '.' && (len(rest) == 1 || rest[1] == '/' ||
+			rest[1] == '.' && (len(rest) == 2 || rest[2] == '/')) {
+			return false
+		}
+		j := strings.IndexByte(rest, '/')
+		if j < 0 {
+			return true
+		}
+		i += 1 + j
+	}
+	return true
+}
+
 func cutPrefix(s, prefix string) (after string, found bool) {
 	if !strings.HasPrefix(s, prefix) {
 		return s, false
@@ -193,9 +237,29 @@ func cutPrefix(s, prefix string) (after string, found bool) {
 	return s[len(prefix):], true
 }
 
+// nameChars marks the bytes allowed in a store object name.
+var nameChars = func() (t [256]bool) {
+	for c := 0; c < len(t); c++ {
+		t[c] = 'a' <= c && c <= 'z' ||
+			'A' <= c && c <= 'Z' ||
+			'0' <= c && c <= '9' ||
+			c == '+' || c == '-' || c == '.' || c == '_' || c == '?' || c == '='
+	}
+	return t
+}()
+
 func isNameChar(c byte) bool {
-	return 'a' <= c && c <= 'z' ||
-		'A' <= c && c <= 'Z' ||
-		'0' <= c && c <= '9' ||
-		c == '+' || c == '-' || c == '.' || c == '_' || c == '?' || c == '='
+	return nameChars[c]
+}
+
+// inDir reports whether the store path is an object in dir.
+// It is equivalent to path.Dir() == dir, without searching path.
+func (path StorePath) inDir(dir StoreDirectory) bool {
+	if dir == "/" {
+		return len(path) > 1 && path[0] == '/' && strings.LastIndexByte(string(path), '/') == 0
+	}
+	// A store path's object name has no slash,
+	// so its directory ends at the slash after dir.
+	return len(path) > len(dir) && path[len(dir)] == '/' && string(path[:len(dir)]) == string(dir) &&
+		strings.IndexByte(string(path[len(dir)+1:]), '/') < 0
 }

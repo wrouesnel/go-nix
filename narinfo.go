@@ -91,6 +91,12 @@ addLoop:
 
 // validateFingerprint validates the subset of fields needed for [NARInfo.WriteFingerprint].
 func (info *NARInfo) validateForFingerprint() error {
+	return info.validateFields(true)
+}
+
+// validateFields is validateForFingerprint, checking each reference
+// only if checkRefs is true.
+func (info *NARInfo) validateFields(checkRefs bool) error {
 	if info.StorePath == "" {
 		return fmt.Errorf("store path empty")
 	}
@@ -106,19 +112,28 @@ func (info *NARInfo) validateForFingerprint() error {
 	if info.NARSize < 0 {
 		return fmt.Errorf("negative nar size")
 	}
+	if !checkRefs {
+		return nil
+	}
+	dir := info.StorePath.Dir()
 	for _, ref := range info.References {
 		if _, err := ParseStorePath(string(ref)); err != nil {
 			return fmt.Errorf("reference: %v", err)
 		}
-		if ref.Dir() != info.StorePath.Dir() {
-			return fmt.Errorf("reference directory = %q (expect %q)", ref.Dir(), info.StorePath.Dir())
+		if !ref.inDir(dir) {
+			return fmt.Errorf("reference directory = %q (expect %q)", ref.Dir(), dir)
 		}
 	}
 	return nil
 }
 
 func (info *NARInfo) validate() error {
-	if err := info.validateForFingerprint(); err != nil {
+	return info.validateAll(true)
+}
+
+// validateAll is validate, checking each reference only if checkRefs is true.
+func (info *NARInfo) validateAll(checkRefs bool) error {
+	if err := info.validateFields(checkRefs); err != nil {
 		return err
 	}
 	if info.URL == "" {
@@ -159,7 +174,7 @@ func (info *NARInfo) validate() error {
 // WriteFingerprint writes the store object's "fingerprint" to the given writer.
 // The fingerprint is the string used for signing.
 func (info *NARInfo) WriteFingerprint(w io.Writer) error {
-	buf, err := info.appendFingerprint(nil)
+	buf, err := info.fingerprint()
 	if err != nil {
 		return err
 	}
@@ -167,6 +182,17 @@ func (info *NARInfo) WriteFingerprint(w io.Writer) error {
 		return fmt.Errorf("compute nix store object fingerprint for %s: %w", info.StorePath, err)
 	}
 	return nil
+}
+
+// fingerprint returns the store object's fingerprint in a buffer of the right size.
+func (info *NARInfo) fingerprint() ([]byte, error) {
+	// "1;", three ';' separators, a base32 hash of up to 64 bytes with
+	// its type, and a 20-digit size.
+	n := 128 + len(info.StorePath)
+	for _, ref := range info.References {
+		n += len(",") + len(ref)
+	}
+	return info.appendFingerprint(make([]byte, 0, n))
 }
 
 // appendFingerprint appends the store object's fingerprint to dst:
@@ -358,17 +384,53 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		}
 	}
 	if len(references) > 0 {
-		info.References = make([]StorePath, 0, len(references))
-		for _, w := range references {
-			ref, err := info.StoreDirectory().Object(string(w))
-			if err != nil {
-				return fmt.Errorf("line %d: References: %v", referencesLineno, err)
-			}
-			info.References = append(info.References, ref)
+		refs, err := joinReferences(info.StoreDirectory(), references)
+		if err != nil {
+			return fmt.Errorf("line %d: References: %v", referencesLineno, err)
 		}
+		info.References = refs
 	}
 
-	return info.validate()
+	// joinReferences has parsed every reference in the store directory.
+	return info.validateAll(false)
+}
+
+// joinReferences returns the store paths in dir of the object names in names.
+// The paths share one allocation: a store object's references
+// are parsed and discarded together.
+func joinReferences(dir StoreDirectory, names [][]byte) ([]StorePath, error) {
+	prefix := string(dir)
+	if prefix == "/" {
+		prefix = ""
+	}
+	n := 0
+	for _, name := range names {
+		n += len(prefix) + len("/") + len(name)
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	for _, name := range names {
+		sb.WriteString(prefix)
+		sb.WriteByte('/')
+		sb.Write(name)
+	}
+	all := sb.String()
+
+	refs := make([]StorePath, len(names))
+	start := 0
+	for i, name := range names {
+		end := start + len(prefix) + len("/") + len(name)
+		// Names cannot contain a slash or be "." or "..", since store object
+		// names may not contain a slash and are longer than that,
+		// so ParseStorePath fully checks the name.
+		ref, err := ParseStorePath(all[start:end])
+		if err != nil {
+			return nil, err
+		}
+		refs[i] = ref
+		start = end
+	}
+	return refs, nil
 }
 
 // MarshalText encodes the information as a .narinfo file.
@@ -377,7 +439,7 @@ func (info *NARInfo) MarshalText() ([]byte, error) {
 		return nil, fmt.Errorf("marshal narinfo: %v", err)
 	}
 
-	var buf []byte
+	buf := make([]byte, 0, info.marshaledSizeHint())
 	buf = append(buf, "StorePath: "...)
 	buf = append(buf, info.StorePath...)
 	buf = append(buf, "\nURL: "...)
@@ -390,14 +452,14 @@ func (info *NARInfo) MarshalText() ([]byte, error) {
 	buf = append(buf, compression...)
 	if !info.FileHash.IsZero() {
 		buf = append(buf, "\nFileHash: "...)
-		buf = append(buf, info.FileHash.Base32()...)
+		buf = info.FileHash.appendBase32(buf)
 	}
 	if info.FileSize != 0 {
 		buf = append(buf, "\nFileSize: "...)
 		buf = strconv.AppendInt(buf, info.FileSize, 10)
 	}
 	buf = append(buf, "\nNarHash: "...)
-	buf = append(buf, info.NARHash.Base32()...)
+	buf = info.NARHash.appendBase32(buf)
 	buf = append(buf, "\nNarSize: "...)
 	buf = strconv.AppendInt(buf, info.NARSize, 10)
 	if len(info.References) > 0 {
@@ -416,12 +478,11 @@ func (info *NARInfo) MarshalText() ([]byte, error) {
 		buf = append(buf, info.System...)
 	}
 	for _, sig := range info.Sig {
-		buf = append(buf, "\nSig: "...)
-		sigData, err := sig.MarshalText()
-		if err != nil {
-			return nil, fmt.Errorf("marshal narinfo: %v", err)
+		if sig == nil {
+			return nil, fmt.Errorf("marshal narinfo: nil signature")
 		}
-		buf = append(buf, sigData...)
+		buf = append(buf, "\nSig: "...)
+		buf = appendKey(buf, sig.name, sig.data)
 	}
 	if !info.CA.IsZero() {
 		buf = append(buf, "\nCA: "...)
@@ -433,6 +494,23 @@ func (info *NARInfo) MarshalText() ([]byte, error) {
 	}
 	buf = append(buf, "\n"...)
 	return buf, nil
+}
+
+// marshaledSizeHint returns an upper bound, in the common case,
+// on the length of [NARInfo.MarshalText]'s result.
+func (info *NARInfo) marshaledSizeHint() int {
+	// Field names, hashes of up to 64 bytes in base32 with their type,
+	// two 20-digit sizes and a content address.
+	n := 256 + len(info.StorePath) + len(info.URL) + len(info.Compression) + len(info.System) + len(info.Deriver)
+	for _, ref := range info.References {
+		n += len(" ") + len(ref)
+	}
+	for _, sig := range info.Sig {
+		if sig != nil {
+			n += len("\nSig: ") + keyTextLen(sig.name, sig.data)
+		}
+	}
+	return n
 }
 
 // CompressionType is an enumeration of compression algorithms used in [NARInfo].

@@ -16,6 +16,20 @@ import (
 // alphabet contains the list of valid characters for the Nix base32 alphabet.
 const alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
 
+// invalidDigit marks bytes outside the alphabet in decodeTable.
+const invalidDigit = 0xff
+
+// decodeTable maps each byte to its value in alphabet, or invalidDigit.
+var decodeTable = func() (t [256]byte) {
+	for i := range t {
+		t[i] = invalidDigit
+	}
+	for i := 0; i < len(alphabet); i++ {
+		t[alphabet[i]] = byte(i)
+	}
+	return t
+}()
+
 // DecodeString returns the bytes represented by the nixbase32 string s or
 // returns an error.
 func DecodeString(s string) ([]byte, error) {
@@ -37,8 +51,8 @@ func Decode(dst, src []byte) (n int, err error) {
 		j := int(b % 8)
 
 		c := src[len(src)-n-1]
-		digit := strings.IndexByte(alphabet, c)
-		if digit == -1 {
+		digit := decodeTable[c]
+		if digit == invalidDigit {
 			return min(i, maxDstSize), fmt.Errorf("decode base32: character %q not in Nix alphabet", c)
 		}
 		if i >= maxDstSize {
@@ -50,9 +64,9 @@ func Decode(dst, src []byte) (n int, err error) {
 		}
 
 		// OR the main pattern
-		dst[i] |= byte(digit) << j
+		dst[i] |= digit << j
 		// calculate the "carry pattern"
-		carry := byte(digit) >> (8 - j)
+		carry := digit >> (8 - j)
 		if i+1 < maxDstSize {
 			dst[i+1] |= carry
 		} else if carry != 0 {
@@ -65,28 +79,23 @@ func Decode(dst, src []byte) (n int, err error) {
 
 // ValidateString returns an error if s is not valid nixbase32.
 func ValidateString(src string) error {
-	maxDstSize := DecodedLen(len(src))
-	for n := 0; n < len(src); n++ {
-		b := uint64(n) * 5
-		i := int(b / 8)
-		j := int(b % 8)
-
-		c := src[len(src)-n-1]
-		digit := strings.IndexByte(alphabet, c)
-		if digit == -1 {
-			return fmt.Errorf("decode base32: character %q not in Nix alphabet", c)
+	for i := 0; i < len(src); i++ {
+		if decodeTable[src[i]] == invalidDigit {
+			return fmt.Errorf("decode base32: character %q not in Nix alphabet", src[i])
 		}
-
-		if i >= maxDstSize {
-			// The digit lies entirely in the padding, so it must be zero.
+	}
+	// The first digit of src is the most significant. Bits at or above
+	// limit do not fit in the decoded bytes, so they must be zero.
+	// Only the first two digits can hold such bits.
+	limit := 8 * DecodedLen(len(src))
+	for n := len(src) - 1; n >= 0 && 5*n+5 > limit; n-- {
+		digit := decodeTable[src[len(src)-n-1]]
+		if 5*n >= limit {
 			if digit != 0 {
 				return fmt.Errorf("decode base32: non-zero padding")
 			}
-		} else if i+1 >= maxDstSize {
-			if carry := byte(digit) >> (8 - j); carry != 0 {
-				// but have a nonzero carry, the encoding is invalid.
-				return fmt.Errorf("decode base32: non-zero padding")
-			}
+		} else if digit>>(limit-5*n) != 0 {
+			return fmt.Errorf("decode base32: non-zero padding")
 		}
 	}
 	return nil

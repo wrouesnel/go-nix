@@ -10,11 +10,19 @@ import (
 )
 
 func marshalKey(name string, data []byte) []byte {
-	buf := make([]byte, 0, len(name)+len(":")+base64.StdEncoding.EncodedLen(len(data)))
-	buf = append(buf, name...)
-	buf = append(buf, ':')
-	base64.StdEncoding.Encode(buf[len(buf):cap(buf)], data)
-	return buf[:cap(buf)]
+	return appendKey(make([]byte, 0, keyTextLen(name, data)), name, data)
+}
+
+// keyTextLen returns the length of the "<name>:<base64 data>" encoding.
+func keyTextLen(name string, data []byte) int {
+	return len(name) + len(":") + base64.StdEncoding.EncodedLen(len(data))
+}
+
+// appendKey appends the "<name>:<base64 data>" encoding to dst.
+func appendKey(dst []byte, name string, data []byte) []byte {
+	dst = append(dst, name...)
+	dst = append(dst, ':')
+	return base64.StdEncoding.AppendEncode(dst, data)
 }
 
 // validateKeyName reports whether name can be used as a key name
@@ -177,7 +185,7 @@ func (pk *PrivateKey) UnmarshalText(data []byte) error {
 
 // SignNARInfo signs the given [NARInfo] with the private key.
 func SignNARInfo(pk *PrivateKey, info *NARInfo) (*Signature, error) {
-	fingerprint, err := info.appendFingerprint(nil)
+	fingerprint, err := info.fingerprint()
 	if err != nil {
 		return nil, fmt.Errorf("sign %s with %s: %v", info.StorePath, pk.name, err)
 	}
@@ -252,7 +260,7 @@ func VerifyNARInfo(trusted []*PublicKey, info *NARInfo, sig *Signature) error {
 		return fmt.Errorf("verify %s: key %s unknown", info.StorePath, sig.Name())
 	}
 
-	fingerprint, err := info.appendFingerprint(nil)
+	fingerprint, err := info.fingerprint()
 	if err != nil {
 		return fmt.Errorf("verify %s: %v", info.StorePath, err)
 	}
