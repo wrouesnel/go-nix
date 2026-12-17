@@ -100,7 +100,7 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		return hdr, nil
 	case readerStateFile:
 		// Advance to end of file.
-		n, err := io.CopyN(io.Discard, nr.r, nr.remaining+int64(nr.padding))
+		n, err := io.CopyN(io.Discard, nr.r, nr.remaining)
 		nr.off += n
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -108,6 +108,14 @@ func (nr *Reader) Next() (_ *Header, err error) {
 		if err != nil {
 			nr.err = fmt.Errorf("nar: %w", err)
 			return nil, nr.err
+		}
+		nr.remaining = 0
+		if err := nr.read(nr.buf[:nr.padding]); err != nil {
+			nr.err = fmt.Errorf("nar: %w", err)
+			return nil, nr.err
+		}
+		if !isZero(nr.buf[:nr.padding]) {
+			return nil, fmt.Errorf("nar: %s: non-zero padding after contents", nr.prefix)
 		}
 		if err := nr.expect(")"); err != nil {
 			return nil, fmt.Errorf("nar: %w", err)
@@ -359,7 +367,21 @@ func (nr *Reader) readSmallString() (n int, err error) {
 	if err := nr.read(nr.buf[:PadStringSize(int(nn))]); err != nil {
 		return 0, err
 	}
+	if !isZero(nr.buf[nn:PadStringSize(int(nn))]) {
+		return 0, errNonZeroPadding
+	}
 	return int(nn), nil
+}
+
+var errNonZeroPadding = errors.New("non-zero string padding")
+
+func isZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (nr *Reader) readString(maxLength int) (string, error) {
@@ -373,6 +395,9 @@ func (nr *Reader) readString(maxLength int) (string, error) {
 	buf := make([]byte, PadStringSize(int(n)))
 	if err := nr.read(buf); err != nil {
 		return "", err
+	}
+	if !isZero(buf[n:]) {
+		return "", errNonZeroPadding
 	}
 	return string(buf[:n]), nil
 }
