@@ -215,6 +215,9 @@ func (h Hash) MarshalText() ([]byte, error) {
 //
 // [Subresource Integrity hash expression]: https://www.w3.org/TR/SRI/#the-integrity-attribute
 func (h *Hash) UnmarshalText(s []byte) error {
+	// Parse into a new value so that h is unchanged on error
+	// and no bytes of a previous, longer hash are left behind.
+	var parsed Hash
 	sep := [1]byte{':'}
 	prefix, rest, hasPrefix := bytes.Cut(s, sep[:])
 	isSRI := false
@@ -226,34 +229,37 @@ func (h *Hash) UnmarshalText(s []byte) error {
 		}
 	}
 	var err error
-	h.typ, err = ParseHashType(string(prefix))
+	parsed.typ, err = ParseHashType(string(prefix))
 	if err != nil {
 		return fmt.Errorf("parse hash %q: %v", s, err)
 	}
+	size := parsed.typ.Size()
 	switch {
-	case isSRI && len(rest) != base64Encoding.EncodedLen(h.typ.Size()):
-		return fmt.Errorf("parse hash %q: wrong length for SRI of type %v", s, h.typ)
-	case len(rest) == hex.EncodedLen(h.typ.Size()):
-		if _, err := hex.Decode(h.hash[:h.typ.Size()], rest); err != nil {
+	case isSRI && len(rest) != base64Encoding.EncodedLen(size):
+		return fmt.Errorf("parse hash %q: wrong length for SRI of type %v", s, parsed.typ)
+	case len(rest) == hex.EncodedLen(size):
+		if _, err := hex.Decode(parsed.hash[:size], rest); err != nil {
 			return fmt.Errorf("parse hash %q: %v", s, err)
 		}
-	case len(rest) == nixbase32.EncodedLen(h.typ.Size()):
-		if _, err := nixbase32.Decode(h.hash[:h.typ.Size()], rest); err != nil {
+	case len(rest) == nixbase32.EncodedLen(size):
+		if _, err := nixbase32.Decode(parsed.hash[:size], rest); err != nil {
 			return fmt.Errorf("parse hash %q: %v", s, err)
 		}
-	case len(rest) == base64Encoding.EncodedLen(h.typ.Size()):
-		buf := make([]byte, base64Encoding.DecodedLen(len(rest)))
-		n, err := base64Encoding.Decode(buf, rest)
+	case len(rest) == base64Encoding.EncodedLen(size):
+		// The decoded length of a padded encoding may exceed size by up to 2 bytes.
+		var buf [len(parsed.hash) + 2]byte
+		n, err := base64Encoding.Decode(buf[:], rest)
 		if err != nil {
 			return fmt.Errorf("parse hash %q: %v", s, err)
 		}
-		if n != h.typ.Size() {
-			return fmt.Errorf("parse hash %q: wrong length for hash of type %v", s, h.typ)
+		if n != size {
+			return fmt.Errorf("parse hash %q: wrong length for hash of type %v", s, parsed.typ)
 		}
-		copy(h.hash[:h.typ.Size()], buf)
+		copy(parsed.hash[:size], buf[:n])
 	default:
-		return fmt.Errorf("parse hash %q: wrong length for hash of type %v", s, h.typ)
+		return fmt.Errorf("parse hash %q: wrong length for hash of type %v", s, parsed.typ)
 	}
+	*h = parsed
 	return nil
 }
 
@@ -353,7 +359,11 @@ func (h *Hasher) BlockSize() int {
 // into the given dst byte slice by cyclically XORing bytes together.
 // If len(dst) >= len(src), dst[:len(src)] will be a copy of src
 // and dst[len(src):] will not be modified.
+// If dst is empty, CompressHash does nothing.
 func CompressHash(dst, src []byte) {
+	if len(dst) == 0 {
+		return
+	}
 	n := copy(dst, src)
 	if n == len(src) {
 		return
