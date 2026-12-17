@@ -119,6 +119,8 @@ type dumpOptions struct {
 	readlink           func(string) (string, error)
 	fsPathToFilterPath func(string) string
 	writerFunc         WriteFunc
+	// copyBuf is the buffer for copying file contents, shared by all files.
+	copyBuf []byte
 }
 
 func (d *dumpOptions) filter(fsPath string, mode fs.FileMode) bool {
@@ -206,7 +208,12 @@ func dumpSingle(outPath string, fsPath string, ent fs.DirEntry, opts *dumpOption
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(opts.nw, f)
+			if opts.copyBuf == nil {
+				opts.copyBuf = make([]byte, 32<<10)
+			}
+			// Hide f's WriteTo method, which would allocate its own buffer
+			// for every file, so that io.CopyBuffer uses ours.
+			_, err = io.CopyBuffer(opts.nw, struct{ io.Reader }{f}, opts.copyBuf)
 			f.Close()
 			if err != nil {
 				return err
