@@ -134,6 +134,12 @@ func ParseStorePath(path string) (StorePath, error) {
 			return "", fmt.Errorf("parse nix store path %s: %q contains illegal character %q", path, base, base[i])
 		}
 	}
+	// Like Nix's checkName, reject names whose first dash-separated
+	// component is "." or "..".
+	if name := base[objectNameDigestLength+1:]; name == "." || name == ".." ||
+		strings.HasPrefix(name, ".-") || strings.HasPrefix(name, "..-") {
+		return "", fmt.Errorf("parse nix store path %s: invalid name %q", path, name)
+	}
 	return StorePath(cleaned), nil
 }
 

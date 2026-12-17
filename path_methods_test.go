@@ -189,3 +189,18 @@ func TestStoreDirectoryObjectUnclean(t *testing.T) {
 		t.Errorf("Object(tooshort) = %q; want error", p)
 	}
 }
+
+func TestParseStorePathDotNames(t *testing.T) {
+	const digest = "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-"
+	// Nix's checkName rejects "." and ".." as the first dash-separated component.
+	for _, name := range []string{".", "..", ".-foo", "..-foo", ".-", "..-"} {
+		if p, err := ParseStorePath(digest + name); err == nil {
+			t.Errorf("ParseStorePath(%q) = %q; want error", digest+name, p)
+		}
+	}
+	for _, name := range []string{".foo", "..foo", "...", "...-foo", "a.", "a..", ".a-b", "-.", "x-.-y"} {
+		if _, err := ParseStorePath(digest + name); err != nil {
+			t.Errorf("ParseStorePath(%q): %v", digest+name, err)
+		}
+	}
+}
