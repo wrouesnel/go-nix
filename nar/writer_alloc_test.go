@@ -329,7 +329,13 @@ func TestWriterEmptyWrite(t *testing.T) {
 	if err := nw.WriteHeader(&Header{Mode: fs.ModeDir}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nw.Write(nil); !errors.Is(err, ErrWriteTooLong) {
-		t.Errorf("Write(nil) on directory = %v; want %v", err, ErrWriteTooLong)
+	if n, err := nw.Write(nil); n != 0 || err != nil {
+		t.Errorf("Write(nil) on directory = %d, %v; want 0, <nil>", n, err)
+	}
+	if _, err := nw.Write([]byte("x")); !errors.Is(err, ErrWriteTooLong) {
+		t.Errorf("Write(data) on directory = %v; want %v", err, ErrWriteTooLong)
+	}
+	if err := nw.Close(); err != nil {
+		t.Error("Close:", err)
 	}
 }

@@ -207,14 +207,18 @@ type truncateSeeker interface {
 // Write returns the error [ErrWriteTooLong]
 // if more than Header.Size bytes are written after WriteHeader.
 //
-// Calling Write on special types like [fs.ModeDir] and [fs.ModeSymlink]
+// Calling Write with data on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
-// An empty write to a regular file always succeeds.
+// An empty write succeeds unless an earlier write failed,
+// as for [archive/tar.Writer].
 func (nw *Writer) Write(p []byte) (n int, err error) {
 	if nw.bw.err != nil {
 		return 0, nw.bw.err
 	}
-	if nw.state != writerStateFile || (nw.remaining <= 0 && len(p) > 0) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if nw.state != writerStateFile || nw.remaining <= 0 {
 		return 0, ErrWriteTooLong
 	}
 	tooLong := len(p) > int(nw.remaining)
