@@ -17,12 +17,21 @@ import (
 // [builtins.filterSource]: https://nixos.org/manual/nix/stable/language/builtins.html#builtins-filterSource
 type SourceFilterFunc func(path string, mode fs.FileMode) bool
 
-// WriteFunc provides an alternative path writer for the NAR file. It is principally useful
-// to use Writer.Truncate when building lazyily allocated NAR files.
-type WriteFunc func(w *Writer, hdr *Header, fspath string) error
+// A WriteFunc supplies the contents of a regular file during a dump,
+// in place of copying the file into w.
+// It is called after w.WriteHeader(hdr), so hdr.ContentOffset holds
+// the offset of the file's contents in the archive,
+// and it must supply exactly hdr.Size bytes using
+// [Writer.Write], [Writer.Truncate] or [Writer.Skip].
+// fsPath is the file's path in the file system being dumped:
+// for [DumpPath] and [DumpPathFilter], that is relative to the parent
+// directory of the dumped path.
+type WriteFunc func(w *Writer, hdr *Header, fsPath string) error
 
+// DumpOptions changes the behavior of [DumpPath], [DumpPathFilter] and [Dumper.Dump].
 type DumpOptions func(dopts *dumpOptions) error
 
+// WithWriterFunc makes a dump supply the contents of regular files with writeFunc.
 func WithWriterFunc(writeFunc WriteFunc) DumpOptions {
 	return func(dopts *dumpOptions) error {
 		dopts.writerFunc = writeFunc
@@ -73,7 +82,8 @@ type Dumper struct {
 	FilterFunc SourceFilterFunc
 	// ReadLink returns the link target of the given path of the filesystem.
 	ReadLink func(string) (string, error)
-	// WriterFunc overrides the default file write behavior
+	// WriterFunc, if not nil, supplies the contents of regular files
+	// instead of copying them from the file system.
 	WriterFunc WriteFunc
 }
 
@@ -90,6 +100,7 @@ func (d *Dumper) Dump(w io.Writer, fsys fs.FS, path string, opts ...DumpOptions)
 		filterFunc: d.FilterFunc,
 		fsys:       fsys,
 		readlink:   d.ReadLink,
+		writerFunc: d.WriterFunc,
 	}
 
 	for _, optFn := range opts {

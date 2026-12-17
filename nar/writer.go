@@ -55,6 +55,9 @@ func NewWriter(w io.Writer) *Writer {
 // If WriteHeader is called with a Header.Path that is
 // equal to or ordered lexicographically before the paths of previous calls to WriteHeader,
 // then WriteHeader will return an error.
+//
+// For regular files, WriteHeader sets hdr.ContentOffset
+// to the offset in the archive where the file's contents begin.
 func (nw *Writer) WriteHeader(hdr *Header) (err error) {
 	if nw.bw.err != nil {
 		return nw.bw.err
@@ -190,10 +193,11 @@ func (nw *Writer) node(hdr *Header) error {
 	return nw.bw.err
 }
 
-// truncateable is the interface to check for the operations we need to support
-// allocation-type dumping
-type truncateable interface {
+// truncateSeeker is the set of operations [Writer.Truncate] needs from the
+// underlying writer to allocate space without writing it. *os.File implements it.
+type truncateSeeker interface {
 	Truncate(size int64) error
+	Seek(offset int64, whence int) (int64, error)
 }
 
 // Write writes to the current file in the NAR archive.
@@ -202,8 +206,9 @@ type truncateable interface {
 //
 // Calling Write on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
+// An empty write to a regular file always succeeds.
 func (nw *Writer) Write(p []byte) (n int, err error) {
-	if nw.state != writerStateFile || nw.remaining <= 0 {
+	if nw.state != writerStateFile || (nw.remaining <= 0 && len(p) > 0) {
 		return 0, ErrWriteTooLong
 	}
 	if nw.bw.err != nil {
@@ -223,28 +228,36 @@ func (nw *Writer) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-// Truncate performs sparse allocation to the current file in the NAR archive
-// *if* the underlying Writer implements Truncate (i.e. is a regular file type).
-// Truncate returns the error [ErrWriteTooLong]
-// if more than Header.Size bytes are written after WriteHeader.
+// Truncate allocates the next size bytes of the current file's contents
+// without writing them, by extending the underlying writer with Truncate
+// and seeking past the new space. On file systems that support sparse files,
+// the allocated region is a hole that reads as zeroes until it is filled in,
+// for example at offsets derived from Header.ContentOffset.
 //
+// The underlying writer must implement Truncate(int64) error and
+// Seek(int64, int) (int64, error), as *os.File does,
+// and its current position must be its end;
+// otherwise Truncate returns [ErrTruncateNotSupported].
+// Truncate may be mixed with [Writer.Write] for the same file.
+//
+// Truncate returns the error [ErrWriteTooLong]
+// if more than Header.Size bytes are allocated or written after WriteHeader,
+// after allocating the remaining bytes.
 // Calling Truncate on special types like [fs.ModeDir] and [fs.ModeSymlink]
-// returns (0, [ErrWriteTooLong]) regardless of what the Header.Size claims.
-func (nw *Writer) Truncate(size int64) (err error) {
-	if nw.state != writerStateFile || nw.remaining <= 0 {
+// returns [ErrWriteTooLong] regardless of what the Header.Size claims.
+func (nw *Writer) Truncate(size int64) error {
+	if nw.state != writerStateFile || (nw.remaining <= 0 && size != 0) {
 		return ErrWriteTooLong
 	}
-
-	// Flush the writer now to get the buffer properly aligned
-	// (and yield any errors).
+	if size < 0 {
+		return fmt.Errorf("nar: truncate: negative size")
+	}
+	// Flush any buffered data so the underlying file position is accurate.
 	nw.bw.flush()
-
 	if nw.bw.err != nil {
 		return nw.bw.err
 	}
-
-	// Check writer supports truncate
-	truncator, ok := nw.bw.w.(truncateable)
+	ts, ok := nw.bw.w.(truncateSeeker)
 	if !ok {
 		return ErrTruncateNotSupported
 	}
@@ -254,50 +267,61 @@ func (nw *Writer) Truncate(size int64) (err error) {
 		size = nw.remaining
 	}
 	if size > 0 {
-		// Do the actual truncate
-		err = truncator.Truncate(size)
-		if err == nil && tooLong {
-			err = ErrWriteTooLong
+		pos, err := ts.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return fmt.Errorf("nar: truncate: %w", err)
 		}
+		if err := ts.Truncate(pos + size); err != nil {
+			return fmt.Errorf("nar: truncate: %w", err)
+		}
+		if _, err := ts.Seek(pos+size, io.SeekStart); err != nil {
+			nw.bw.err = fmt.Errorf("nar: truncate: %w", err)
+			return nw.bw.err
+		}
+		nw.remaining -= size
+		nw.bw.off += size
 	}
-	nw.remaining -= size
-	// Fake the number of written bytes
-	nw.bw.off += size
-	return err
+	if tooLong {
+		return ErrWriteTooLong
+	}
+	return nil
 }
 
-// Skip discards buffer space for the current file and returns the underlying
-// writer so a callback can implement the actual writes. It is an error to retain
-// a reference to this object after the next call to WriteHeader.
-// Skip returns the error [ErrWriteTooLong] if more than Header.Size bytes are
-// skipped after WriteHeader.
-// It is expected that the caller has or will advance the underlying writer
-// file-position by the number of skipped bytes.
+// Skip advances the current file by size bytes without writing them
+// and returns the underlying writer, so the caller can write those bytes itself,
+// for example with io.Copy to let the runtime use sendfile or splice.
+// Any buffered archive data is flushed first, so the underlying writer is
+// positioned at the start of the skipped bytes.
+// The caller must write exactly the skipped number of bytes to the returned writer
+// before calling any other method of nw, and must not retain the writer.
+// Misuse corrupts the archive.
 //
+// Skip returns the error [ErrWriteTooLong]
+// if more than Header.Size bytes are skipped or written after WriteHeader,
+// after skipping the remaining bytes; the returned writer is still valid
+// for those bytes.
 // Calling Skip on special types like [fs.ModeDir] and [fs.ModeSymlink]
 // returns (nil, [ErrWriteTooLong]) regardless of what the Header.Size claims.
-//
-// This is an advanced interface: misuse will easily cause corrupted output.
-func (nw *Writer) Skip(size int64) (writer io.Writer, err error) {
-	if nw.state != writerStateFile || nw.remaining <= 0 {
+func (nw *Writer) Skip(size int64) (io.Writer, error) {
+	if nw.state != writerStateFile || (nw.remaining <= 0 && size != 0) {
 		return nil, ErrWriteTooLong
 	}
-
-	// Flush the writer now to get the buffer properly aligned
-	// (and yield any errors).
+	if size < 0 {
+		return nil, fmt.Errorf("nar: skip: negative size")
+	}
 	nw.bw.flush()
-
 	if nw.bw.err != nil {
 		return nil, nw.bw.err
 	}
-
 	tooLong := size > nw.remaining
 	if tooLong {
 		size = nw.remaining
 	}
 	nw.remaining -= size
-	// Fake the number of written bytes
 	nw.bw.off += size
+	if tooLong {
+		return nw.bw.w, ErrWriteTooLong
+	}
 	return nw.bw.w, nil
 }
 
