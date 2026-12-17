@@ -6,6 +6,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // NARInfoExtension is the file extension for a file containing NAR information.
@@ -106,7 +107,10 @@ func (info *NARInfo) validateForFingerprint() error {
 		return fmt.Errorf("negative nar size")
 	}
 	for _, ref := range info.References {
-		if ref != "" && ref.Dir() != info.StorePath.Dir() {
+		if _, err := ParseStorePath(string(ref)); err != nil {
+			return fmt.Errorf("reference: %v", err)
+		}
+		if ref.Dir() != info.StorePath.Dir() {
 			return fmt.Errorf("reference directory = %q (expect %q)", ref.Dir(), info.StorePath.Dir())
 		}
 	}
@@ -119,6 +123,13 @@ func (info *NARInfo) validate() error {
 	}
 	if info.URL == "" {
 		return fmt.Errorf("url empty")
+	}
+	// Values are written one per line, so a newline would inject fields.
+	if strings.ContainsAny(info.URL, "\r\n") {
+		return fmt.Errorf("url contains a newline")
+	}
+	if strings.ContainsAny(info.System, "\r\n") {
+		return fmt.Errorf("system contains a newline")
 	}
 	if !info.Compression.IsKnown() {
 		return fmt.Errorf("unknown compression %q", info.Compression)

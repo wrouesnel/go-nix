@@ -2,7 +2,6 @@ package nix
 
 import (
 	"bytes"
-	"crypto"
 	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
@@ -18,16 +17,28 @@ func marshalKey(name string, data []byte) []byte {
 	return buf[:cap(buf)]
 }
 
+// validateKeyName reports whether name can be used as a key name
+// in the "<name>:<base64 data>" encoding.
+func validateKeyName(name []byte) error {
+	if len(name) == 0 {
+		return fmt.Errorf("name is empty")
+	}
+	if bytes.IndexByte(name, ':') != -1 {
+		return fmt.Errorf("name %q contains ':'", name)
+	}
+	if bytes.IndexFunc(name, unicode.IsSpace) != -1 {
+		return fmt.Errorf("name %q contains spaces", name)
+	}
+	return nil
+}
+
 func unmarshalKey(s []byte, wantDataSize int) (name string, data []byte, err error) {
 	nameBytes, base64Data, ok := bytes.Cut(s, []byte(":"))
 	if !ok {
 		return "", nil, fmt.Errorf("missing ':'")
 	}
-	if len(nameBytes) == 0 {
-		return "", nil, fmt.Errorf("name is empty")
-	}
-	if bytes.IndexFunc(nameBytes, unicode.IsSpace) != -1 {
-		return "", nil, fmt.Errorf("name %q contains spaces", nameBytes)
+	if err := validateKeyName(nameBytes); err != nil {
+		return "", nil, err
 	}
 
 	data = make([]byte, base64.StdEncoding.DecodedLen(len(base64Data)))
@@ -79,12 +90,13 @@ func (pub *PublicKey) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText parses the string encoding of a public key.
+// On error, pub is unchanged.
 func (pub *PublicKey) UnmarshalText(data []byte) error {
-	var err error
-	pub.name, pub.data, err = unmarshalKey(data, ed25519.PublicKeySize)
+	name, key, err := unmarshalKey(data, ed25519.PublicKeySize)
 	if err != nil {
 		return fmt.Errorf("unmarshal nix public key %q: %v", data, err)
 	}
+	pub.name, pub.data = name, key
 	return nil
 }
 
@@ -98,7 +110,11 @@ type PrivateKey struct {
 
 // GenerateKey generates a Nix signing key using entropy from rand.
 // If rand is nil, [crypto/rand.Reader] will be used.
+// The name must be non-empty and must not contain ':' or spaces.
 func GenerateKey(name string, rand io.Reader) (*PublicKey, *PrivateKey, error) {
+	if err := validateKeyName([]byte(name)); err != nil {
+		return nil, nil, fmt.Errorf("generate nix signing key: %v", err)
+	}
 	pub, pk, err := ed25519.GenerateKey(rand)
 	if err != nil {
 		return nil, nil, fmt.Errorf("generate nix signing key: %v", err)
@@ -144,12 +160,18 @@ func (pk *PrivateKey) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText parses the string encoding of a private key.
+// It returns an error if the public half of the key does not match its seed.
+// On error, pk is unchanged.
 func (pk *PrivateKey) UnmarshalText(data []byte) error {
-	var err error
-	pk.name, pk.data, err = unmarshalKey(data, ed25519.PrivateKeySize)
+	name, key, err := unmarshalKey(data, ed25519.PrivateKeySize)
 	if err != nil {
 		return fmt.Errorf("unmarshal nix private key: %v", err)
 	}
+	derived := ed25519.NewKeyFromSeed(key[:ed25519.SeedSize])
+	if !bytes.Equal(derived, key) {
+		return fmt.Errorf("unmarshal nix private key %s: public key does not match seed", name)
+	}
+	pk.name, pk.data = name, key
 	return nil
 }
 
@@ -159,13 +181,9 @@ func SignNARInfo(pk *PrivateKey, info *NARInfo) (*Signature, error) {
 	if err := info.WriteFingerprint(buf); err != nil {
 		return nil, fmt.Errorf("sign %s with %s: %v", info.StorePath, pk.name, err)
 	}
-	sig, err := pk.data.Sign(nil, buf.Bytes(), crypto.Hash(0))
-	if err != nil {
-		return nil, fmt.Errorf("sign %s with %s: %v", info.StorePath, pk.name, err)
-	}
 	return &Signature{
 		name: pk.name,
-		data: sig,
+		data: ed25519.Sign(pk.data, buf.Bytes()),
 	}, nil
 }
 
@@ -206,12 +224,13 @@ func (sig *Signature) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText parses the string encoding of a signature.
+// On error, sig is unchanged.
 func (sig *Signature) UnmarshalText(data []byte) error {
-	var err error
-	sig.name, sig.data, err = unmarshalKey(data, ed25519.SignatureSize)
+	name, sigData, err := unmarshalKey(data, ed25519.SignatureSize)
 	if err != nil {
 		return fmt.Errorf("unmarshal nix signature %q: %v", data, err)
 	}
+	sig.name, sig.data = name, sigData
 	return nil
 }
 
