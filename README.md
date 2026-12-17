@@ -1,24 +1,41 @@
 # go-nix - Nix library for Go
 
-[![Go Reference](https://pkg.go.dev/badge/zombiezen.com/go/nix.svg)][reference docs]
+[![Go Reference](https://pkg.go.dev/badge/github.com/wrouesnel/go-nix.svg)][reference docs]
 
-*STATUS*: Experimental
+A Go library for working with [Nix][] store objects, binary caches and derivations.
 
-This repository is a streamlined fork of [github.com/nix-community/go-nix][],
-a library to interoperate with [Nix][].
-I am currently working on upstreaming these changes.
-Until then, I am making my development branch available as `zombiezen.com/go/nix`.
+It began as a fork of [zombiezen.com/go/nix][zombiezen], itself a streamlined fork of
+[github.com/nix-community/go-nix][nix-community]. It is developed independently,
+to fix problems and add features at the pace the tools built on it need.
 
 [Nix]: https://nixos.org/
-[github.com/nix-community/go-nix]: https://github.com/nix-community/go-nix
-[reference docs]: https://pkg.go.dev/zombiezen.com/go/nix
+[zombiezen]: https://github.com/zombiezen/go-nix
+[nix-community]: https://github.com/nix-community/go-nix
+[reference docs]: https://pkg.go.dev/github.com/wrouesnel/go-nix
+
+## Packages
+
+- `github.com/wrouesnel/go-nix`: store paths and directories, hashes, content addresses,
+  `.narinfo` files (`NARInfo`), `nix-cache-info` files (`CacheInfo`),
+  and signing keys and signatures.
+- `nar`: reading, writing and listing NAR archives, an `io/fs` view of a NAR (`NewFS`),
+  and dumping file systems to NAR. `Writer.Skip`, `Writer.Truncate` and the `WithWriterFunc`
+  dump option let callers supply file contents themselves, for example with
+  `sendfile`/`splice`, or by allocating sparse space and filling it in later.
+- `derivation`: reading, writing and validating `.drv` files, and computing their
+  store paths and output paths.
+- `nixbase32`: Nix's base-32 encoding.
+- `cmd/gonix`: a command-line tool exercising the library.
 
 ## Install
 
 ```shell
-go get zombiezen.com/go/nix
+go get github.com/wrouesnel/go-nix
 ```
 
 ## License
 
 [Apache 2.0](LICENSE)
+
+The derivation test fixtures in `derivation/testdata` come from
+[github.com/nix-community/go-nix][nix-community], also licensed under Apache 2.0.
