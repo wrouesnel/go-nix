@@ -72,6 +72,24 @@ func (d *Derivation) DrvPath(dir nix.StoreDirectory) (nix.StorePath, error) {
 	return p, nil
 }
 
+// fixedOutputPath returns the store path in dir of a fixed output
+// of a derivation with the given name, as its hash determines it.
+// The output must be one whose Kind is FixedOutput.
+func fixedOutputPath(dir nix.StoreDirectory, name string, o *Output) (nix.StorePath, error) {
+	// Kind has checked the hash, and that text hashing uses sha256.
+	h, _ := o.fixedHash()
+	method, typ, _ := parseHashAlgorithm(o.HashAlgorithm)
+	switch {
+	case method == methodRecursive && typ == nix.SHA256:
+		return makeStorePath(dir, "source", h.RawBase16(), name)
+	case method == methodText:
+		return makeStorePath(dir, "text", h.RawBase16(), name)
+	default:
+		inner := sha256Hex([]byte("fixed:out:" + method + typ.String() + ":" + h.RawBase16() + ":"))
+		return makeStorePath(dir, "output:out", inner, name)
+	}
+}
+
 // CalculateDrvReplacement returns the string that replaces the derivation's
 // path in the ATerm of derivations that depend on it, when computing their
 // output paths (the base16 "hash modulo" in Nix's terms).
@@ -89,7 +107,12 @@ func (d *Derivation) CalculateDrvReplacement(inputReplacements map[nix.StorePath
 	case FixedOutput:
 		o := d.Outputs["out"]
 		h, _ := o.fixedHash() // Type has checked the hash.
-		return sha256Hex([]byte("fixed:out:" + o.HashAlgorithm + ":" + h.RawBase16() + ":" + string(o.Path))), nil
+		// Like Nix, use the path the hash gives, not the one recorded.
+		path, err := fixedOutputPath(o.Path.Dir(), d.Name(), o)
+		if err != nil {
+			return "", err
+		}
+		return sha256Hex([]byte("fixed:out:" + o.HashAlgorithm + ":" + h.RawBase16() + ":" + string(path))), nil
 	case InputAddressed:
 		if inputReplacements == nil {
 			inputReplacements = map[nix.StorePath]string{}
@@ -125,23 +148,7 @@ func (d *Derivation) CalculateOutputPaths(dir nix.StoreDirectory, inputReplaceme
 	paths := make(map[string]nix.StorePath, len(d.Outputs))
 	switch kind {
 	case FixedOutput:
-		o := d.Outputs["out"]
-		// Type has checked the hash and its algorithm.
-		h, _ := o.fixedHash()
-		method, typ, _ := parseHashAlgorithm(o.HashAlgorithm)
-		var p nix.StorePath
-		switch {
-		case method == methodRecursive && typ == nix.SHA256:
-			p, err = makeStorePath(dir, "source", h.RawBase16(), name)
-		case method == methodText:
-			if typ != nix.SHA256 {
-				return nil, fmt.Errorf("output paths: text output must use sha256, not %v", typ)
-			}
-			p, err = makeStorePath(dir, "text", h.RawBase16(), name)
-		default:
-			inner := sha256Hex([]byte("fixed:out:" + method + typ.String() + ":" + h.RawBase16() + ":"))
-			p, err = makeStorePath(dir, "output:out", inner, name)
-		}
+		p, err := fixedOutputPath(dir, name, d.Outputs["out"])
 		if err != nil {
 			return nil, fmt.Errorf("output paths: %w", err)
 		}
@@ -177,10 +184,12 @@ func (d *Derivation) CalculateOutputPaths(dir nix.StoreDirectory, inputReplaceme
 // lookup returns the derivation stored at a path.
 func (d *Derivation) InputReplacements(lookup func(nix.StorePath) (*Derivation, error)) (map[nix.StorePath]string, error) {
 	memo := make(map[nix.StorePath]string)
-	var replacement func(path nix.StorePath, visiting map[nix.StorePath]bool) (string, error)
-	replacement = func(path nix.StorePath, visiting map[nix.StorePath]bool) (string, error) {
+	// outputs records the output names of each input derivation looked up.
+	outputs := make(map[nix.StorePath]map[string]*Output)
+	var replacement func(path nix.StorePath, used []string, visiting map[nix.StorePath]bool) (string, error)
+	replacement = func(path nix.StorePath, used []string, visiting map[nix.StorePath]bool) (string, error) {
 		if r, ok := memo[path]; ok {
-			return r, nil
+			return r, checkOutputsExist(path, used, outputs[path])
 		}
 		if visiting[path] {
 			return "", fmt.Errorf("input derivation cycle at %s", path)
@@ -195,11 +204,15 @@ func (d *Derivation) InputReplacements(lookup func(nix.StorePath) (*Derivation, 
 		if drv == nil {
 			return "", fmt.Errorf("input derivation %s: not found", path)
 		}
+		if err := checkOutputsExist(path, used, drv.Outputs); err != nil {
+			return "", err
+		}
+		outputs[path] = drv.Outputs
 		var inputs map[nix.StorePath]string
 		if kind, _ := drv.Type(); kind != FixedOutput {
 			inputs = make(map[nix.StorePath]string, len(drv.InputDerivations))
 			for input := range drv.InputDerivations {
-				if inputs[input], err = replacement(input, visiting); err != nil {
+				if inputs[input], err = replacement(input, drv.InputDerivations[input], visiting); err != nil {
 					return "", err
 				}
 			}
@@ -215,11 +228,22 @@ func (d *Derivation) InputReplacements(lookup func(nix.StorePath) (*Derivation, 
 	result := make(map[nix.StorePath]string, len(d.InputDerivations))
 	visiting := make(map[nix.StorePath]bool)
 	for input := range d.InputDerivations {
-		r, err := replacement(input, visiting)
+		r, err := replacement(input, d.InputDerivations[input], visiting)
 		if err != nil {
 			return nil, err
 		}
 		result[input] = r
 	}
 	return result, nil
+}
+
+// checkOutputsExist returns an error, as Nix does,
+// if an input derivation does not have every output used from it.
+func checkOutputsExist(path nix.StorePath, used []string, outputs map[string]*Output) error {
+	for _, name := range used {
+		if _, ok := outputs[name]; !ok {
+			return fmt.Errorf("input derivation %s has no output %q", path, name)
+		}
+	}
+	return nil
 }

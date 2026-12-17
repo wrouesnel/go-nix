@@ -267,15 +267,20 @@ func TestEscaping(t *testing.T) {
 }
 
 func TestUnmarshalTextEscapes(t *testing.T) {
-	// Nix maps \n, \r and \t to control characters
-	// and any other escaped byte to itself.
-	text := `Derive([("out","/nix/store/x9cyj78gzd1wjf0xsiad1pa3ricbj566-test","","")],[],[],"a\qb","\\\"",["\n\r\t"],[("name","test")])`
+	// Nix writes only the escapes \", \\, \n, \r and \t.
+	text := `Derive([("out","/nix/store/x9cyj78gzd1wjf0xsiad1pa3ricbj566-test","","")],[],[],"a\\b","\\\"",["\n\r\t"],[("name","test")])`
 	drv := new(Derivation)
 	if err := drv.UnmarshalText([]byte(text)); err != nil {
 		t.Fatal(err)
 	}
-	if drv.Platform != "aqb" {
-		t.Errorf("Platform = %q; want %q", drv.Platform, "aqb")
+	if drv.Platform != `a\b` {
+		t.Errorf("Platform = %q; want %q", drv.Platform, `a\b`)
+	}
+	// Nix would read any other escaped byte as itself, but never writes one,
+	// so such a file is not in canonical form.
+	bad := strings.Replace(text, `"a\\b"`, `"a\qb"`, 1)
+	if err := new(Derivation).UnmarshalText([]byte(bad)); err == nil {
+		t.Errorf("UnmarshalText(%s) = <nil>; want error for \\q", bad)
 	}
 	if drv.Builder != `\"` {
 		t.Errorf("Builder = %q; want %q", drv.Builder, `\"`)
@@ -349,7 +354,11 @@ func TestOutputKind(t *testing.T) {
 		{"FixedFlat", Output{Path: path, HashAlgorithm: "sha256", Hash: hash}, FixedOutput, false},
 		{"FixedRecursive", Output{Path: path, HashAlgorithm: "r:sha256", Hash: hash}, FixedOutput, false},
 		{"FixedText", Output{Path: path, HashAlgorithm: "text:sha256", Hash: hash}, FixedOutput, false},
-		{"FixedBase32Hash", Output{Path: path, HashAlgorithm: "sha256", Hash: "1dlism6qdx60nvzj0v7ndr7lfahl4a8zmzckp13hqgdx7xpj7v2g"}, FixedOutput, false},
+		// Nix writes fixed-output hashes only in lowercase base16.
+		{"FixedBase32Hash", Output{Path: path, HashAlgorithm: "sha256", Hash: "1dlism6qdx60nvzj0v7ndr7lfahl4a8zmzckp13hqgdx7xpj7v2g"}, 0, true},
+		{"FixedUpperBase16Hash", Output{Path: path, HashAlgorithm: "sha256", Hash: strings.ToUpper(hash)}, 0, true},
+		{"TextSHA1", Output{Path: path, HashAlgorithm: "text:sha1", Hash: strings.Repeat("0", 40)}, 0, true},
+		{"FloatingTextSHA1", Output{HashAlgorithm: "text:sha1"}, 0, true},
 		{"Floating", Output{HashAlgorithm: "r:sha256"}, Floating, false},
 		{"Impure", Output{HashAlgorithm: "r:sha256", Hash: "impure"}, Impure, false},
 		{"HashWithoutAlgorithm", Output{Path: path, Hash: hash}, 0, true},
@@ -465,7 +474,7 @@ func TestValidate(t *testing.T) {
 		}, true},
 		{"NoPlatform", func(d *Derivation) { d.Platform = "" }, true},
 		{"NoBuilder", func(d *Derivation) { d.Builder = "" }, true},
-		{"EmptyEnvName", func(d *Derivation) { d.Env[""] = "x" }, true},
+		{"EmptyEnvName", func(d *Derivation) { d.Env[""] = "x" }, false}, // Nix allows it.
 		{"NoName", func(d *Derivation) { delete(d.Env, "name") }, true},
 		{"StructuredAttrsNoName", func(d *Derivation) {
 			delete(d.Env, "name")

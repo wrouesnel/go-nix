@@ -119,6 +119,9 @@ func (p *atermParser) derivation() (*Derivation, error) {
 		if err != nil {
 			return err
 		}
+		if err := checkSortedUnique(outputs); err != nil {
+			return fmt.Errorf("input derivation %s: outputs: %w", path, err)
+		}
 		drv.InputDerivations[nix.StorePath(path)] = outputs
 		return p.expect(')')
 	})
@@ -131,6 +134,9 @@ func (p *atermParser) derivation() (*Derivation, error) {
 
 	// Input sources: ["path",...]
 	srcs, err := p.stringList()
+	if err == nil {
+		err = checkSortedUnique(srcs)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("input sources: %w", err)
 	}
@@ -194,6 +200,16 @@ func (p *atermParser) expect(c byte) error {
 		return fmt.Errorf("expected %q, got %q", c, p.data[p.pos])
 	}
 	p.pos++
+	return nil
+}
+
+// checkSortedUnique returns an error if list is not sorted without duplicates.
+func checkSortedUnique[S ~string](list []S) error {
+	for i := 1; i < len(list); i++ {
+		if list[i] <= list[i-1] {
+			return fmt.Errorf("%q not sorted after %q", list[i], list[i-1])
+		}
+	}
 	return nil
 }
 
@@ -302,6 +318,11 @@ func (p *atermParser) escapedString(start int) (string, error) {
 				c = '\r'
 			case 't':
 				c = '\t'
+			case '"', '\\':
+			default:
+				// Nix reads any other escaped byte as itself, but never writes
+				// one, so it would not survive a round trip.
+				return "", fmt.Errorf("non-canonical escape \\%c", c)
 			}
 		}
 		buf = append(buf, c)

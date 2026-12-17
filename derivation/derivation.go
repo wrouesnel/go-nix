@@ -7,6 +7,7 @@
 package derivation
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,10 +82,12 @@ func (d *Derivation) Type() (OutputKind, error) {
 			return 0, fmt.Errorf("derivation mixes %v and %v outputs", kind, k)
 		}
 		if k == Floating {
-			if floatingAlgo != "" && o.HashAlgorithm != floatingAlgo {
+			// Like Nix, require the same hash algorithm, whatever the method.
+			_, typ, _ := parseHashAlgorithm(o.HashAlgorithm) // Kind has checked it.
+			if floatingAlgo != "" && typ.String() != floatingAlgo {
 				return 0, errors.New("floating content-addressed outputs use different hash algorithms")
 			}
-			floatingAlgo = o.HashAlgorithm
+			floatingAlgo = typ.String()
 		}
 	}
 	if kind == FixedOutput {
@@ -100,30 +103,71 @@ func (d *Derivation) Type() (OutputKind, error) {
 
 // Validate reports whether the derivation is well formed:
 // it has at least one output, its outputs are of one valid kind,
-// its inputs are sorted, unique store paths,
-// and it has a name, a platform and a builder.
+// its store paths are canonical and in one store directory,
+// a fixed output's path is the one its hash gives,
+// its inputs are sorted and unique,
+// and it has a valid name, a platform and a builder.
 func (d *Derivation) Validate() error {
-	if _, err := d.Type(); err != nil {
+	kind, err := d.Type()
+	if err != nil {
 		return err
 	}
-	for name, o := range d.Outputs {
-		if name == "" {
+	name := d.Name()
+	if name == "" {
+		return errors.New("derivation has no name")
+	}
+	// The name must be valid in the derivation's own store path.
+	if _, err := nix.DefaultStoreDirectory.Object(strings.Repeat("0", 32) + "-" + name + ".drv"); err != nil {
+		return fmt.Errorf("derivation name %q: %w", name, err)
+	}
+
+	var dir nix.StoreDirectory
+	checkPath := func(what string, p nix.StorePath) error {
+		parsed, err := nix.ParseStorePath(string(p))
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		if parsed != p {
+			return fmt.Errorf("%s: %s is not in canonical form (%s)", what, p, parsed)
+		}
+		if dir == "" {
+			dir = p.Dir()
+		} else if p.Dir() != dir {
+			return fmt.Errorf("%s: %s is not in store directory %s", what, p, dir)
+		}
+		return nil
+	}
+
+	for _, outputName := range sortedKeys(d.Outputs) {
+		o := d.Outputs[outputName]
+		if outputName == "" {
 			return errors.New("empty output name")
 		}
-		if o.Path != "" {
-			if _, err := nix.ParseStorePath(string(o.Path)); err != nil {
-				return fmt.Errorf("output %q: %w", name, err)
+		if o.Path == "" {
+			continue
+		}
+		if err := checkPath(fmt.Sprintf("output %q", outputName), o.Path); err != nil {
+			return err
+		}
+		if kind == FixedOutput {
+			want, err := fixedOutputPath(o.Path.Dir(), name, o)
+			if err != nil {
+				return fmt.Errorf("output %q: %w", outputName, err)
+			}
+			if o.Path != want {
+				return fmt.Errorf("output %q: path %s does not match its hash (want %s)", outputName, o.Path, want)
 			}
 		}
 	}
 
-	for drvPath, outputNames := range d.InputDerivations {
-		if _, err := nix.ParseStorePath(string(drvPath)); err != nil {
-			return fmt.Errorf("input derivation: %w", err)
+	for _, drvPath := range sortedKeys(d.InputDerivations) {
+		if err := checkPath("input derivation", drvPath); err != nil {
+			return err
 		}
 		if !drvPath.IsDerivation() {
 			return fmt.Errorf("input derivation %s is not a .drv", drvPath)
 		}
+		outputNames := d.InputDerivations[drvPath]
 		if len(outputNames) == 0 {
 			return fmt.Errorf("input derivation %s uses no outputs", drvPath)
 		}
@@ -138,8 +182,8 @@ func (d *Derivation) Validate() error {
 	}
 
 	for i, src := range d.InputSources {
-		if _, err := nix.ParseStorePath(string(src)); err != nil {
-			return fmt.Errorf("input source: %w", err)
+		if err := checkPath("input source", src); err != nil {
+			return err
 		}
 		if i > 0 && src <= d.InputSources[i-1] {
 			return fmt.Errorf("input sources not sorted and unique (%s after %s)", src, d.InputSources[i-1])
@@ -151,14 +195,6 @@ func (d *Derivation) Validate() error {
 	}
 	if d.Builder == "" {
 		return errors.New("builder is empty")
-	}
-	for k := range d.Env {
-		if k == "" {
-			return errors.New("empty environment variable name")
-		}
-	}
-	if d.Name() == "" {
-		return errors.New("derivation has no name")
 	}
 	return nil
 }
@@ -226,8 +262,12 @@ func (o *Output) Kind() (OutputKind, error) {
 		}
 		return InputAddressed, nil
 	}
-	if _, _, err := parseHashAlgorithm(o.HashAlgorithm); err != nil {
+	method, typ, err := parseHashAlgorithm(o.HashAlgorithm)
+	if err != nil {
 		return 0, err
+	}
+	if method == methodText && typ != nix.SHA256 {
+		return 0, fmt.Errorf("hash algorithm %q: text hashing requires sha256", o.HashAlgorithm)
 	}
 	switch o.Hash {
 	case "impure":
@@ -241,8 +281,13 @@ func (o *Output) Kind() (OutputKind, error) {
 		}
 		return Floating, nil
 	default:
-		if _, err := o.fixedHash(); err != nil {
+		h, err := o.fixedHash()
+		if err != nil {
 			return 0, err
+		}
+		if o.Hash != h.RawBase16() {
+			// Nix writes fixed-output hashes in lowercase base16 only.
+			return 0, fmt.Errorf("output hash %q is not in lowercase base16", o.Hash)
 		}
 		if o.Path == "" {
 			return 0, errors.New("fixed output has no path")
@@ -287,20 +332,172 @@ func parseHashAlgorithm(s string) (method string, typ nix.HashType, err error) {
 	return method, typ, nil
 }
 
-// derivationJSON has Derivation's fields without its methods,
-// so JSON encoding uses the fields rather than the ATerm text methods.
-type derivationJSON Derivation
+// derivationJSON is a derivation as `nix show-derivation` and
+// `nix derivation show` print it.
+type derivationJSON struct {
+	// Name is printed by newer versions of Nix.
+	Name             string                            `json:"name,omitempty"`
+	Outputs          map[string]*Output                `json:"outputs"`
+	InputSources     []nix.StorePath                   `json:"inputSrcs"`
+	InputDerivations map[nix.StorePath]json.RawMessage `json:"inputDrvs"`
+	Platform         string                            `json:"system"`
+	Builder          string                            `json:"builder"`
+	Arguments        []string                          `json:"args"`
+	Env              map[string]string                 `json:"env"`
+}
 
 // MarshalJSON encodes the derivation as a JSON object
 // in the format of `nix show-derivation`.
 // Like Nix, it replaces bytes that are not valid UTF-8 with U+FFFD,
 // so derivations with such strings do not survive a JSON round trip.
 func (d *Derivation) MarshalJSON() ([]byte, error) {
-	return json.Marshal((*derivationJSON)(d))
+	j := derivationJSON{
+		Outputs:          d.Outputs,
+		InputSources:     d.InputSources,
+		InputDerivations: make(map[nix.StorePath]json.RawMessage, len(d.InputDerivations)),
+		Platform:         d.Platform,
+		Builder:          d.Builder,
+		Arguments:        d.Arguments,
+		Env:              d.Env,
+	}
+	// Like Nix, write empty lists and objects rather than null.
+	if j.Outputs == nil {
+		j.Outputs = map[string]*Output{}
+	}
+	if j.InputSources == nil {
+		j.InputSources = []nix.StorePath{}
+	}
+	if j.Arguments == nil {
+		j.Arguments = []string{}
+	}
+	if j.Env == nil {
+		j.Env = map[string]string{}
+	}
+	for path, outputs := range d.InputDerivations {
+		if outputs == nil {
+			outputs = []string{}
+		}
+		raw, _ := json.Marshal(outputs) // Marshaling strings cannot fail.
+		j.InputDerivations[path] = raw
+	}
+	return json.Marshal(&j)
 }
 
-// UnmarshalJSON decodes a JSON object
-// in the format of `nix show-derivation`.
+// UnmarshalJSON decodes a JSON object in the format of
+// `nix show-derivation`, or of `nix derivation show` from newer
+// versions of Nix. It returns an error for fields it does not know,
+// rather than silently misreading a format it does not support.
 func (d *Derivation) UnmarshalJSON(data []byte) error {
-	return json.Unmarshal(data, (*derivationJSON)(d))
+	var j derivationJSON
+	if err := decodeStrict(data, &j); err != nil {
+		return fmt.Errorf("unmarshal derivation: %w", err)
+	}
+	drv := Derivation{
+		Outputs:          j.Outputs,
+		InputSources:     j.InputSources,
+		InputDerivations: make(map[nix.StorePath][]string, len(j.InputDerivations)),
+		Platform:         j.Platform,
+		Builder:          j.Builder,
+		Arguments:        j.Arguments,
+		Env:              j.Env,
+	}
+	for path, raw := range j.InputDerivations {
+		outputs, err := unmarshalInputOutputs(raw)
+		if err != nil {
+			return fmt.Errorf("unmarshal derivation: input derivation %s: %w", path, err)
+		}
+		drv.InputDerivations[path] = outputs
+	}
+	if j.Name != "" && j.Name != drv.Name() {
+		return fmt.Errorf("unmarshal derivation: name %q does not match environment name %q", j.Name, drv.Name())
+	}
+	*d = drv
+	return nil
+}
+
+// unmarshalInputOutputs decodes the outputs used from an input derivation:
+// a list of names, or in newer versions of Nix an object with
+// "outputs" and (unsupported) "dynamicOutputs".
+func unmarshalInputOutputs(raw json.RawMessage) ([]string, error) {
+	var outputs []string
+	if err := json.Unmarshal(raw, &outputs); err == nil {
+		return outputs, nil
+	}
+	var obj struct {
+		Outputs        []string                   `json:"outputs"`
+		DynamicOutputs map[string]json.RawMessage `json:"dynamicOutputs"`
+	}
+	if err := decodeStrict(raw, &obj); err != nil {
+		return nil, err
+	}
+	if len(obj.DynamicOutputs) > 0 {
+		return nil, errors.New("dynamic outputs are not supported")
+	}
+	return obj.Outputs, nil
+}
+
+// outputJSON is an output as either format of Nix's JSON prints it.
+type outputJSON struct {
+	Path     nix.StorePath `json:"path,omitempty"`
+	HashAlgo string        `json:"hashAlgo,omitempty"`
+	Hash     string        `json:"hash,omitempty"`
+	// Method is printed by newer versions of Nix, with HashAlgo then
+	// holding only the hash algorithm.
+	Method string `json:"method,omitempty"`
+	Impure bool   `json:"impure,omitempty"`
+}
+
+// MarshalJSON encodes the output as `nix show-derivation` does.
+func (o *Output) MarshalJSON() ([]byte, error) {
+	j := outputJSON{Path: o.Path, HashAlgo: o.HashAlgorithm, Hash: o.Hash}
+	if o.Hash == "impure" {
+		j.Hash = ""
+		j.Impure = true
+	}
+	return json.Marshal(&j)
+}
+
+// UnmarshalJSON decodes an output in either format of Nix's JSON.
+func (o *Output) UnmarshalJSON(data []byte) error {
+	var j outputJSON
+	if err := decodeStrict(data, &j); err != nil {
+		return err
+	}
+	out := Output{Path: j.Path, HashAlgorithm: j.HashAlgo, Hash: j.Hash}
+	if j.Method != "" {
+		if strings.Contains(j.HashAlgo, ":") {
+			return fmt.Errorf("output has method %q and hash algorithm %q with a method", j.Method, j.HashAlgo)
+		}
+		switch j.Method {
+		case "flat":
+			out.HashAlgorithm = methodFlat + j.HashAlgo
+		case "nar":
+			out.HashAlgorithm = methodRecursive + j.HashAlgo
+		case "text":
+			out.HashAlgorithm = methodText + j.HashAlgo
+		default:
+			return fmt.Errorf("unsupported output method %q", j.Method)
+		}
+	}
+	if j.Impure {
+		if j.Hash != "" {
+			return errors.New("impure output has a hash")
+		}
+		out.Hash = "impure"
+	}
+	*o = out
+	return nil
+}
+
+// decodeStrict decodes JSON into v, rejecting unknown fields and trailing data.
+func decodeStrict(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data[dec.InputOffset():])) > 0 {
+		return errors.New("data after JSON value")
+	}
+	return nil
 }
