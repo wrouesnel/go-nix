@@ -133,18 +133,18 @@ func (d *dumpOptions) filter(fsPath string, mode fs.FileMode) bool {
 }
 
 func dump(path string, lstatEntry fs.DirEntry, opts *dumpOptions) error {
-	if !lstatEntry.IsDir() {
-		err := dumpSingle("", path, lstatEntry, opts)
-		if err == fs.SkipDir {
-			return fmt.Errorf("dump nar: entire path is excluded")
-		}
-		if err != nil {
-			return fmt.Errorf("dump nar: %w", err)
-		}
+	var err error
+	if lstatEntry.IsDir() {
+		err = dumpRecursive(path, opts)
 	} else {
-		if err := dumpRecursive(path, opts); err != nil {
-			return fmt.Errorf("dump nar: %w", err)
-		}
+		err = dumpSingle("", path, lstatEntry, opts)
+	}
+	if err != nil {
+		return fmt.Errorf("dump nar: %w", err)
+	}
+	if opts.nw.state == writerStateInit {
+		// The filter excluded the root.
+		return fmt.Errorf("dump nar: entire path is excluded")
 	}
 	if err := opts.nw.Close(); err != nil {
 		return fmt.Errorf("dump nar: %w", err)
@@ -154,6 +154,11 @@ func dump(path string, lstatEntry fs.DirEntry, opts *dumpOptions) error {
 
 func dumpRecursive(rootPath string, opts *dumpOptions) error {
 	return fs.WalkDir(opts.fsys, rootPath, func(path string, ent fs.DirEntry, err error) error {
+		if err != nil {
+			// A directory that cannot be read, or a root that cannot be stat'ed.
+			// Skipping it would silently produce an incomplete archive.
+			return err
+		}
 		var outPath string
 		switch {
 		case path == rootPath:
@@ -260,10 +265,11 @@ func lstatFS(fsys fs.FS, name string) (fs.DirEntry, error) {
 			Err:  err,
 		}
 	}
+	base := slashpath.Base(name)
 	i := sort.Search(len(entries), func(i int) bool {
-		return entries[i].Name() >= name
+		return entries[i].Name() >= base
 	})
-	if i >= len(entries) || entries[i].Name() != name {
+	if i >= len(entries) || entries[i].Name() != base {
 		return nil, &fs.PathError{
 			Op:   "lstat",
 			Path: name,
