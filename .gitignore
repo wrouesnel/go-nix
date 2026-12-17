@@ -1,1 +1,4 @@
 /gonix
+*.test
+*.prof
+*.out
