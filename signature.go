@@ -185,6 +185,10 @@ func (pk *PrivateKey) UnmarshalText(data []byte) error {
 
 // SignNARInfo signs the given [NARInfo] with the private key.
 func SignNARInfo(pk *PrivateKey, info *NARInfo) (*Signature, error) {
+	if pk == nil || len(pk.data) != ed25519.PrivateKeySize {
+		// A zero PrivateKey would make ed25519.Sign panic.
+		return nil, fmt.Errorf("sign %s: not a valid private key", info.StorePath)
+	}
 	fingerprint, err := info.fingerprint()
 	if err != nil {
 		return nil, fmt.Errorf("sign %s with %s: %v", info.StorePath, pk.name, err)

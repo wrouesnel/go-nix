@@ -16,8 +16,9 @@ to fix problems and add features at the pace the tools built on it need.
 ## Packages
 
 - `github.com/wrouesnel/go-nix`: store paths and directories, hashes, content addresses,
-  `.narinfo` files (`NARInfo`), `nix-cache-info` files (`CacheInfo`),
-  and signing keys and signatures.
+  `.narinfo` files (`NARInfo`, keeping fields it does not know so files can be rewritten),
+  `nix-cache-info` files (`CacheInfo`), signing keys and key files, and signing, re-signing
+  and verifying `.narinfo` files.
 - `nar`: reading, writing and listing NAR archives, an `io/fs` view of a NAR (`NewFS`),
   and dumping file systems to NAR. `Writer.Skip`, `Writer.Truncate` and the `WithWriterFunc`
   dump option let callers supply file contents themselves, for example with

@@ -55,6 +55,27 @@ type NARInfo struct {
 	Sig []*Signature
 	// CA is an optional content-addressability assertion.
 	CA ContentAddress
+	// Extra holds fields this package does not know, in the order they
+	// appeared, so that a .narinfo file can be rewritten (for example,
+	// re-signed) without losing them. [NARInfo.MarshalText] writes them
+	// after the known fields.
+	Extra []NARInfoField
+}
+
+// A NARInfoField is a "Key: Value" line of a .narinfo file
+// that [NARInfo] has no field for.
+type NARInfoField struct {
+	Key   string
+	Value string
+}
+
+// validExtraKey reports whether key can be written as an extra field
+// and read back as one.
+func validExtraKey(key string) bool {
+	if key == "" || key == "Sig" || narInfoFields[key] != 0 {
+		return false
+	}
+	return !strings.ContainsAny(key, ":\r\n")
 }
 
 // Clone returns a deep copy of an info struct.
@@ -63,6 +84,7 @@ func (info *NARInfo) Clone() *NARInfo {
 	*info2 = *info
 	info2.References = append([]StorePath(nil), info.References...)
 	info2.Sig = append([]*Signature(nil), info.Sig...)
+	info2.Extra = append([]NARInfoField(nil), info.Extra...)
 	return info2
 }
 
@@ -171,6 +193,14 @@ func (info *NARInfo) validateAll(checkRefs bool) error {
 	}
 	if !info.Compression.IsKnown() {
 		return fmt.Errorf("unknown compression %q", info.Compression)
+	}
+	for _, f := range info.Extra {
+		if !validExtraKey(f.Key) {
+			return fmt.Errorf("invalid extra field name %q", f.Key)
+		}
+		if strings.ContainsAny(f.Value, "\r\n") {
+			return fmt.Errorf("extra field %s contains a newline", f.Key)
+		}
 	}
 
 	if info.FileSize < 0 {
@@ -389,6 +419,12 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 			if err := info.CA.UnmarshalText(value); err != nil {
 				return fmt.Errorf("line %d: CA: %v", lineno, err)
 			}
+		default:
+			// Like Nix, accept fields it does not know. Keep them,
+			// unless they could not be written back as they were read.
+			if validExtraKey(string(key)) && bytes.IndexByte(value, '\r') < 0 {
+				info.Extra = append(info.Extra, NARInfoField{Key: string(key), Value: string(value)})
+			}
 		}
 	}
 
@@ -541,6 +577,12 @@ func (info *NARInfo) MarshalText() ([]byte, error) {
 		}
 		buf = append(buf, caData...)
 	}
+	for _, f := range info.Extra {
+		buf = append(buf, '\n')
+		buf = append(buf, f.Key...)
+		buf = append(buf, ": "...)
+		buf = append(buf, f.Value...)
+	}
 	buf = append(buf, "\n"...)
 	return buf, nil
 }
@@ -553,6 +595,9 @@ func (info *NARInfo) marshaledSizeHint() int {
 	n := 256 + len(info.StorePath) + len(info.URL) + len(info.Compression) + len(info.System) + len(info.Deriver)
 	for _, ref := range info.References {
 		n += len(" ") + len(ref)
+	}
+	for _, f := range info.Extra {
+		n += len("\n: ") + len(f.Key) + len(f.Value)
 	}
 	for _, sig := range info.Sig {
 		if sig != nil {
