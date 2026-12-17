@@ -91,7 +91,30 @@ addLoop:
 
 // validateFingerprint validates the subset of fields needed for [NARInfo.WriteFingerprint].
 func (info *NARInfo) validateForFingerprint() error {
-	return info.validateFields(true)
+	if err := info.validateFields(true); err != nil {
+		return err
+	}
+	// Signatures rest on the NAR hash, so like Nix, require SHA-256.
+	if info.NARHash.Type() != SHA256 {
+		return fmt.Errorf("nar hash is %v, not sha256", info.NARHash.Type())
+	}
+	return nil
+}
+
+// checkCanonical returns an error if p is not a valid store path
+// in canonical form, as [ParseStorePath] returns it.
+// A path that is valid but not canonical, such as "/nix//store/...",
+// would be written out and signed in a form other than the one
+// a reader parses.
+func checkCanonical(p StorePath) error {
+	parsed, err := ParseStorePath(string(p))
+	if err != nil {
+		return err
+	}
+	if parsed != p {
+		return fmt.Errorf("%q is not in canonical form (%s)", p, parsed)
+	}
+	return nil
 }
 
 // validateFields is validateForFingerprint, checking each reference
@@ -100,7 +123,7 @@ func (info *NARInfo) validateFields(checkRefs bool) error {
 	if info.StorePath == "" {
 		return fmt.Errorf("store path empty")
 	}
-	if _, err := ParseStorePath(string(info.StorePath)); err != nil {
+	if err := checkCanonical(info.StorePath); err != nil {
 		return fmt.Errorf("store path: %v", err)
 	}
 	if info.NARHash.IsZero() {
@@ -117,7 +140,7 @@ func (info *NARInfo) validateFields(checkRefs bool) error {
 	}
 	dir := info.StorePath.Dir()
 	for _, ref := range info.References {
-		if _, err := ParseStorePath(string(ref)); err != nil {
+		if err := checkCanonical(ref); err != nil {
 			return fmt.Errorf("reference: %v", err)
 		}
 		if !ref.inDir(dir) {
@@ -164,8 +187,13 @@ func (info *NARInfo) validateAll(checkRefs bool) error {
 		}
 	}
 
-	if info.Deriver != "" && info.Deriver.Dir() != info.StorePath.Dir() {
-		return fmt.Errorf("deriver directory = %q (expect %q)", info.Deriver.Dir(), info.StorePath.Dir())
+	if info.Deriver != "" {
+		if err := checkCanonical(info.Deriver); err != nil {
+			return fmt.Errorf("deriver: %v", err)
+		}
+		if !info.Deriver.inDir(info.StorePath.Dir()) {
+			return fmt.Errorf("deriver directory = %q (expect %q)", info.Deriver.Dir(), info.StorePath.Dir())
+		}
 	}
 
 	return nil
@@ -234,6 +262,11 @@ const unknownDeriver = "unknown-deriver"
 // A Deriver of "unknown-deriver" is treated as no deriver, as Nix does.
 // It returns an error if a field other than Sig appears more than once.
 // On error, info is unchanged.
+//
+// The store path may be in any store directory, and is cleaned as
+// [ParseStorePath] cleans it, so "/nix/store/../../etc/..." is read as
+// "/etc/...". Like Nix, callers that expect a particular store directory
+// must check [NARInfo.StoreDirectory] themselves.
 func (info *NARInfo) UnmarshalText(src []byte) error {
 	parsed := new(NARInfo)
 	if err := parsed.unmarshalText(src); err != nil {
@@ -307,11 +340,9 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 		case "URL":
 			info.URL = string(value)
 		case "Compression":
+			// Like Nix, treat an empty value as the default, bzip2.
 			info.Compression = compressionType(value)
-			if info.Compression == "" {
-				return fmt.Errorf("line %d: empty Compression", lineno)
-			}
-			if !info.Compression.IsKnown() {
+			if info.Compression != "" && !info.Compression.IsKnown() {
 				return fmt.Errorf("line %d: unknown compression %q", lineno, info.Compression)
 			}
 		case "FileHash":
@@ -324,8 +355,8 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 			if err != nil {
 				return fmt.Errorf("line %d: FileSize: %v", lineno, err)
 			}
-			if info.FileSize <= 0 {
-				return fmt.Errorf("line %d: FileSize is non-positive", lineno)
+			if info.FileSize < 0 {
+				return fmt.Errorf("line %d: FileSize is negative", lineno)
 			}
 		case "NarHash":
 			if err := info.NARHash.UnmarshalText(value); err != nil {
@@ -341,7 +372,7 @@ func (info *NARInfo) unmarshalText(src []byte) error {
 				return fmt.Errorf("line %d: NarSize is non-positive", lineno)
 			}
 		case "References":
-			references = bytes.Fields(value)
+			references = splitReferences(value)
 			referencesLineno = lineno
 		case "Deriver":
 			deriverObject = value
@@ -579,4 +610,21 @@ func (ct CompressionType) IsKnown() bool {
 	default:
 		return false
 	}
+}
+
+// splitReferences splits a References value into names
+// on the separators Nix uses: spaces and tabs.
+func splitReferences(value []byte) [][]byte {
+	var names [][]byte
+	for len(value) > 0 {
+		i := bytes.IndexAny(value, " \t")
+		if i < 0 {
+			return append(names, value)
+		}
+		if i > 0 {
+			names = append(names, value[:i])
+		}
+		value = value[i+1:]
+	}
+	return names
 }

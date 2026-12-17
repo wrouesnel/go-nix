@@ -259,6 +259,10 @@ func VerifyNARInfo(trusted []*PublicKey, info *NARInfo, sig *Signature) error {
 	if foundPub == nil {
 		return fmt.Errorf("verify %s: key %s unknown", info.StorePath, sig.Name())
 	}
+	if len(foundPub.data) != ed25519.PublicKeySize {
+		// A zero PublicKey would make ed25519.Verify panic.
+		return fmt.Errorf("verify %s: key %s is not a valid public key", info.StorePath, sig.Name())
+	}
 
 	fingerprint, err := info.fingerprint()
 	if err != nil {

@@ -70,11 +70,10 @@ func TestNARInfoUnmarshalTextErrors(t *testing.T) {
 		"EmptyStorePath":     replace("StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1", "StorePath: "),
 		"BadStorePath":       replace("StorePath: /nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1", "StorePath: /nix/store/x"),
 		"NoStorePath":        replace(lineOf("StorePath"), ""),
-		"EmptyCompression":   replace("Compression: xz", "Compression: "),
 		"UnknownCompression": replace("Compression: xz", "Compression: rar"),
 		"BadFileHash":        replace("FileHash: sha256:", "FileHash: sha3:"),
 		"BadFileSize":        replace("FileSize: 50088", "FileSize: lots"),
-		"ZeroFileSize":       replace("FileSize: 50088", "FileSize: 0"),
+		"NegativeFileSize":   replace("FileSize: 50088", "FileSize: -1"),
 		"BadNarHash":         replace("NarHash: sha256:", "NarHash: md5:"),
 		"BadNarSize":         replace("NarSize: 226488", "NarSize: -1"),
 		"NonNumericNarSize":  replace("NarSize: 226488", "NarSize: big"),
@@ -128,7 +127,6 @@ func TestNARInfoUnmarshalTextErrors(t *testing.T) {
 
 func TestCacheInfoUnmarshalTextErrors(t *testing.T) {
 	tests := map[string]string{
-		"NoColon":          "StoreDir /nix/store\n",
 		"BadPriority":      "Priority: high\n",
 		"RelativeStoreDir": "StoreDir: nix/store\n",
 	}

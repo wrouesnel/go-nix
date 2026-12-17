@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // CacheInfoName is the name of the binary cache resource
@@ -31,6 +32,13 @@ func (info *CacheInfo) MarshalText() ([]byte, error) {
 	storeDir := info.StoreDirectory
 	if storeDir == "" {
 		storeDir = DefaultStoreDirectory
+	}
+	if _, err := CleanStoreDirectory(string(storeDir)); err != nil {
+		return nil, fmt.Errorf("marshal %s: StoreDir: %v", CacheInfoName, err)
+	}
+	if strings.ContainsAny(string(storeDir), "\r\n") {
+		// Values are written one per line, so a newline would inject fields.
+		return nil, fmt.Errorf("marshal %s: StoreDir contains a newline", CacheInfoName)
 	}
 	var buf []byte
 	buf = append(buf, "StoreDir: "...)
@@ -66,7 +74,8 @@ func (info *CacheInfo) unmarshalText(data []byte) error {
 		}
 		i := bytes.IndexByte(line, ':')
 		if i == -1 {
-			return fmt.Errorf("unmarshal %s: line %d: missing ':'", CacheInfoName, lineno)
+			// Nix skips lines without a colon.
+			continue
 		}
 		val := bytes.TrimSpace(line[i+1:])
 		switch string(line[:i]) {

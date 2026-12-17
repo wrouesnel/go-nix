@@ -76,7 +76,10 @@ func (dir StoreDirectory) ParsePath(path string) (storePath StorePath, sub strin
 		return "", "", fmt.Errorf("parse nix store path %s: not absolute", path)
 	}
 	cleaned := slashpath.Clean(path)
-	dirPrefix := slashpath.Clean(string(dir)) + "/"
+	dirPrefix := slashpath.Clean(string(dir))
+	if dirPrefix != "/" {
+		dirPrefix += "/"
+	}
 	tail, ok := cutPrefix(cleaned, dirPrefix)
 	if !ok {
 		return "", "", fmt.Errorf("parse nix store path %s: outside %s", path, dir)
@@ -104,6 +107,9 @@ const (
 
 // ParseStorePath parses an absolute slash-separated path as a [store path]
 // (i.e. an immediate child of a Nix store directory).
+// The path is cleaned first, as [path.Clean] does,
+// and may be in any store directory:
+// use [StorePath.Dir] to check which.
 //
 // [store path]: https://nixos.org/manual/nix/stable/glossary.html#gloss-store-path
 func ParseStorePath(path string) (StorePath, error) {
